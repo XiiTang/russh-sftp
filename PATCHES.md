@@ -152,7 +152,7 @@ close_session regain upstream graceful behavior. First-error retention stays.
 
 Upstream File::poll_write never encounters transient full admission because
 its output queue is unbounded. Keep its packet/ack accounting and the fork's
-required bounded queue; use Tokio's PollSender reservation before allocating
+required bounded queue; use the shared owned admission reservation before allocating
 or dispatching the File WRITE. Ready permits enter the same terminal-locked
 admission checkpoint as ordinary requests. Raw synchronous requests retain
 explicit Limited refusal. Only the existing queue reservation is retained across a pending poll; no
@@ -175,12 +175,14 @@ raw submission error and advances position only after submission. The fork's
 necessary difference is waiting for its bounded queue, instead of upstream's
 unbounded enqueue. That wait must preserve the existing Driver terminal
 owner's first cause and refusal, rather than inventing a BrokenPipe or waiting
-for capacity after close. The private WriteSender wraps Tokio's PollSender
-with that same terminal cause and the driver's existing close signal, now also
-signalled on read/write termination. It registers the close wake before
-checking the cause; reservation failure resolves through the retained cause.
-Driver::send_reserved still serializes final admission with termination;
-terminal refusal aborts any pending reservation. No new end owner or replay.
+for capacity after close. After rebasing W4c onto ea996e85, File polls the
+same `RawSftpSession::admission()` future as other waiting submitters. That
+future selects the driver's existing close signal against `reserve_owned`,
+prefers the published terminal cause when both are ready, and checks the
+retained cause after reservation. `Driver::send_in` serializes every final
+admission with termination. A refused or abandoned reservation returns its
+room. This replaces the File-only WriteSender/send_reserved path; no second
+capacity or terminal owner and no replay remain.
 
 File regressions drive a genuinely full queue on the current-thread runtime,
 then explicit close, checking its wake, typed NotSent(Closed), and unchanged
@@ -193,3 +195,56 @@ advance. F5's graceful drain and explicit abort/join remain unchanged.
 On macOS arm64 with consumer Rust 1.97.0, `cargo test --lib --tests`, strict
 lib/tests Clippy and workspace fmt pass (exit 0), including both regressions
 and the existing capacity/packet-position and graceful-drain tests.
+
+## Admission into the pending output queue (W4c)
+
+Plan v23 W4c and W11f: the fork's 32-packet pending output queue
+at `ea996e85` is reachable. Raw `Driver::send` only tries it synchronously
+under the terminal lock, refusing a full queue with `Error::Limited`; that
+base already waits for File WRITE capacity under the retained terminal owner.
+Current upstream HEAD `2ef937985fa965a3e1a8a83828ce7acab30719d6` was fetched and
+compared: `client/mod.rs::run_with_config` still uses an unbounded queue and
+`rawsession.rs` sends every request into it. It offers no owned bounded
+admission or per-request completion sink. Boundless submits under its own session lock,
+which a CLOSE must not leave between native admission and its handle table's
+removal, so it cannot wait for room there: a waiter holding that lock would
+block every request that already holds room and waits for the lock.
+
+`Driver::admission()` and `RawSftpSession::admission()` return a future that
+borrows nothing and resolves to an `Admission`: room for one packet, reserved
+through Tokio's `Sender::reserve_owned` (1.53.3 `sync/mpsc/bounded.rs:1265`).
+The existing close signal wakes it even when a full queue cannot drain;
+close/reset answers it with `Error::NotSent` carrying the first terminal cause,
+including after the receiver ends. Dropping an
+unspent `Admission` returns its room. `Driver::send_admitted(admission, bytes)`
+spends it under the same terminal lock as `send`: the transport's end still
+refuses it, a full queue never does, and an admission from another session is
+refused (`UnexpectedBehavior`). This is the readiness/call split of tower's
+`Buffer` (0.5.3 `buffer/service.rs:97-128`), where readiness reserves a channel
+slot that the call then spends.
+
+`RawSftpSession::submit(Option<Admission>) -> Submit` submits one request
+synchronously. Each `Submit` method sends what the `RawSftpSession` method of
+the same name sends, with the same local checks, and returns a `Request<T>`
+that answers what that method returns (`Request` is `Request<Packet>` by
+default; `ReadRequest` is `Request<Data>`). `Submit::close` and `Submit::read`
+admit as `close_submit` and `read_submit` do, under the handle lock. Without an
+admission a full queue still refuses with `Error::Limited`; a refused request
+sends nothing, leaves no pending reply and returns its admission's room. The
+asynchronous methods, `close_submit`, `read_submit`, and `File` delegate to the
+same final admission checkpoint. File polls this same admission future before
+creating a request ID or WRITE packet, retaining upstream packet/ACK and
+position accounting and ea996e85's terminal refusal. Synchronous raw methods
+still refuse full capacity immediately. Graceful close still drains accepted
+output, and explicit shutdown still aborts and joins blocked transport tasks.
+Cancelling a capacity wait or dropping an unspent admission sends no packet;
+no retry, timeout policy, extra queue or semaphore is added.
+
+Regression: `rawsession::admission_tests`
+(`an_admission_waits_for_room_and_its_request_is_never_refused_for_room`,
+`the_sessions_end_answers_a_waiting_admission`,
+`a_refused_admitted_request_returns_its_room`) and `tests/admission.rs`
+(`requests_submitted_in_reserved_room_answer_what_their_methods_return`: init,
+open, a READ of the opened handle, a STATUS error and CLOSE, each in reserved
+room). On the unchanged fork they do not compile: `admission`, `Admission` and
+`submit` are absent.

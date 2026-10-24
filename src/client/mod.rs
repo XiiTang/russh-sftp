@@ -6,11 +6,14 @@ pub(crate) mod runtime;
 mod session;
 
 pub use handler::Handler;
-pub use rawsession::RawSftpSession;
+pub use rawsession::{RawSftpSession, Submit};
 pub use session::SftpSession;
 
 use bytes::Bytes;
-use std::sync::{Arc, Mutex};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     io::{self, AsyncRead, AsyncWrite, AsyncWriteExt},
     select,
@@ -92,42 +95,14 @@ where
     run_with_config(stream, handler, &Config::default())
 }
 
-// A bounded readiness adapter, sharing Driver's retained terminal owner.
-// Only Driver::send_reserved admits the packet, under that owner's lock.
-pub(crate) struct WriteSender {
-    sender: tokio_util::sync::PollSender<Bytes>,
-    ended: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
-    terminal: Arc<Mutex<Option<error::Error>>>,
-}
-impl WriteSender {
-    pub(crate) fn abort_send(&mut self) {
-        self.sender.abort_send();
-    }
-    #[cfg(test)]
-    pub(crate) fn get_ref(&self) -> Option<&mpsc::Sender<Bytes>> {
-        self.sender.get_ref()
-    }
-    pub(crate) fn poll_reserve(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), error::Error>> {
-        // Register the terminal wake before reading the cause. Publication
-        // precedes cancellation, including when no queue capacity can change.
-        let _ = std::future::Future::poll(self.ended.as_mut(), cx);
-        let cause = self.terminal.lock().unwrap().clone();
-        if let Some(cause) = cause {
-            self.abort_send();
-            return std::task::Poll::Ready(Err(error::Error::NotSent(Arc::new(cause))));
-        }
-        self.sender.poll_reserve(cx).map_err(|_| {
-            let cause = self
-                .terminal
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or(error::Error::Closed);
-            error::Error::NotSent(Arc::new(cause))
-        })
+/// Room for one packet in a session's pending output queue, reserved by
+/// [`Driver::admission`] (or [`RawSftpSession::admission`]) and spent by the
+/// one submission it is given to. Dropping it unspent returns the room.
+pub struct Admission(mpsc::OwnedPermit<Bytes>);
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission")
     }
 }
 
@@ -143,42 +118,76 @@ impl Driver {
         self.stop.is_cancelled() || self.tx.is_closed()
     }
     pub fn send(&self, bytes: Bytes) -> Result<(), error::Error> {
+        self.send_in(None, bytes)
+    }
+    /// Wait for room for one packet in the pending output queue, without
+    /// holding anything of the caller's: the future borrows nothing. The
+    /// transport's end answers it with `NotSent` and its cause.
+    pub fn admission(
+        &self,
+    ) -> impl Future<Output = Result<Admission, error::Error>> + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        let terminal = self.terminal.clone();
+        let closing = self.closing.clone();
+        async move {
+            let ended = || {
+                error::Error::NotSent(Arc::new(
+                    terminal
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or(error::Error::Closed),
+                ))
+            };
+            // The same terminal owner wakes File and raw-request capacity waits.
+            // Prefer its published cause even when capacity is also ready.
+            select! {
+                biased;
+                _ = closing.cancelled() => Err(ended()),
+                permit = tx.reserve_owned() => {
+                    let permit = permit.map_err(|_| ended())?;
+                    if terminal.lock().unwrap().is_some() {
+                        return Err(ended());
+                    }
+                    Ok(Admission(permit))
+                }
+            }
+        }
+    }
+    /// Send `bytes` in the room `admission` reserved: never refused for a
+    /// full queue. The transport's end still refuses it, as it refuses
+    /// [`Self::send`].
+    pub fn send_admitted(&self, admission: Admission, bytes: Bytes) -> Result<(), error::Error> {
+        self.send_in(Some(admission), bytes)
+    }
+    pub(crate) fn send_in(
+        &self,
+        admission: Option<Admission>,
+        bytes: Bytes,
+    ) -> Result<(), error::Error> {
         // Serialize admission with publishing termination. A successful enqueue
         // may already have reached the wire; a refused enqueue never has.
         let terminal = self.terminal.lock().unwrap();
         if let Some(error) = &*terminal {
             return Err(error::Error::NotSent(Arc::new(error.clone())));
         }
-        self.tx.try_send(bytes).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                error::Error::Limited("SFTP pending output queue is full".into())
+        match admission {
+            Some(Admission(permit)) if permit.same_channel_as_sender(&self.tx) => {
+                permit.send(bytes);
+                Ok(())
             }
-            mpsc::error::TrySendError::Closed(_) => {
-                error::Error::NotSent(Arc::new(error::Error::Closed))
-            }
-        })
-    }
-    pub(crate) fn sender(&self) -> WriteSender {
-        WriteSender {
-            sender: tokio_util::sync::PollSender::new(self.tx.clone()),
-            ended: Box::pin(self.closing.clone().cancelled_owned()),
-            terminal: self.terminal.clone(),
+            Some(_) => Err(error::Error::UnexpectedBehavior(
+                "SFTP admission belongs to another session".into(),
+            )),
+            None => self.tx.try_send(bytes).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    error::Error::Limited("SFTP pending output queue is full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    error::Error::NotSent(Arc::new(error::Error::Closed))
+                }
+            }),
         }
-    }
-    pub(crate) fn send_reserved(
-        &self,
-        sender: &mut WriteSender,
-        bytes: Bytes,
-    ) -> Result<(), error::Error> {
-        let terminal = self.terminal.lock().unwrap();
-        if let Some(error) = &*terminal {
-            sender.abort_send();
-            return Err(error::Error::NotSent(Arc::new(error.clone())));
-        }
-        sender
-            .sender
-            .send_item(bytes)
-            .map_err(|_| error::Error::NotSent(Arc::new(error::Error::Closed)))
     }
     pub fn close(&self) {
         self.terminal

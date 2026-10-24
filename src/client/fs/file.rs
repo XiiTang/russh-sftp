@@ -14,7 +14,7 @@ use crate::{
         error::Error,
         rawsession::{Request, SftpResult},
         session::Features,
-        RawSftpSession,
+        Admission, RawSftpSession,
     },
     protocol::{Packet, StatusCode},
 };
@@ -147,7 +147,7 @@ struct FileState {
     f_flush: StateFn<()>,
     f_shutdown: StateFn<()>,
     write_acks: VecDeque<Request>,
-    write_sender: crate::client::WriteSender,
+    f_write: StateFn<Admission>,
 }
 
 /// Provides high-level methods for interaction with a remote file.
@@ -173,7 +173,6 @@ pub struct File {
 
 impl File {
     pub(crate) fn new(session: Arc<RawSftpSession>, handle: Vec<u8>, features: Features) -> Self {
-        let write_sender = session.write_sender();
         Self {
             session,
             handle,
@@ -186,7 +185,7 @@ impl File {
                 f_flush: None,
                 f_shutdown: None,
                 write_acks: VecDeque::with_capacity(features.max_concurrent_writes),
-                write_sender,
+                f_write: None,
             },
             pos: 0,
             closed: false,
@@ -274,7 +273,7 @@ fn poll_drain_writes(
 
 impl Drop for File {
     fn drop(&mut self) {
-        self.state.write_sender.abort_send();
+        self.state.f_write = None;
         if self.closed {
             return;
         }
@@ -406,9 +405,15 @@ impl AsyncWrite for File {
         let offset = self.pos;
 
         let this = self.as_mut().get_mut();
-        ready!(this.state.write_sender.poll_reserve(cx)).map_err(io::Error::from)?;
+        let pending = this.state.f_write.get_or_insert_with(|| {
+            let admission = this.session.admission();
+            Box::pin(async move { admission.await.map_err(io::Error::from) })
+        });
+        let admission = ready!(pending.as_mut().poll(cx));
+        this.state.f_write = None;
+        let admission = admission?;
         match this.session.write_nowait_from_slice(
-            &mut this.state.write_sender,
+            admission,
             this.handle.as_slice(),
             offset,
             &buf[..len],
@@ -420,10 +425,7 @@ impl AsyncWrite for File {
                 self.state.write_acks.push_back(rx);
                 Poll::Ready(Ok(len))
             }
-            Err(e) => {
-                self.state.write_sender.abort_send();
-                Poll::Ready(Err(e.into()))
-            }
+            Err(e) => Poll::Ready(Err(e.into())),
         }
     }
 
@@ -495,8 +497,6 @@ impl AsyncWrite for File {
 #[cfg(test)]
 mod write_capacity_tests {
     use super::*;
-    use bytes::Bytes;
-    use tokio::io::AsyncReadExt;
 
     fn features() -> Features {
         Features {
@@ -615,13 +615,8 @@ mod write_capacity_tests {
     async fn a_file_write_waits_for_a_full_output_queue_then_sends_once() {
         let (local, mut peer) = tokio::io::duplex(4096);
         let session = Arc::new(RawSftpSession::new(local));
-        let sender = session.write_sender();
         for _ in 0..32 {
-            sender
-                .get_ref()
-                .unwrap()
-                .try_send(Bytes::from_static(b"q"))
-                .unwrap();
+            drop(session.submit(None).stat("queued").unwrap());
         }
         let mut file = File::new(
             session.clone(),
@@ -642,9 +637,13 @@ mod write_capacity_tests {
         assert!(futures::poll!(&mut write).is_pending());
         write.await.unwrap();
         assert_eq!(file.pos, 4);
-        let mut queued = [0; 32];
-        peer.read_exact(&mut queued).await.unwrap();
-        assert_eq!(queued, [b'q'; 32]);
+        for _ in 0..32 {
+            let mut bytes = crate::utils::read_packet(&mut peer, 1024).await.unwrap();
+            assert!(matches!(
+                Packet::try_from(&mut bytes).unwrap(),
+                Packet::Stat(_)
+            ));
+        }
         let mut bytes = crate::utils::read_packet(&mut peer, 1024).await.unwrap();
         let Packet::Write(packet) = Packet::try_from(&mut bytes).unwrap() else {
             panic!("expected WRITE");
