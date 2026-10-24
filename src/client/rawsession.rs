@@ -33,14 +33,92 @@ use crate::{
 };
 
 pub type SftpResult<T> = Result<T, Error>;
-type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
+type SharedRequests = HashMap<Option<u32>, Pending>;
 /// What a request's reply packet answers, as its asynchronous method returns it.
 type Reply<T> = Arc<dyn Fn(Packet) -> SftpResult<T> + Send + Sync>;
+/// A request's sink, shared by its pending reply and its waiter until one of
+/// them holds an answer the waiter will not take.
+type Disposition = Arc<Mutex<Option<Box<dyn FnOnce(SftpResult<Packet>) + Send>>>>;
+
+/// A per-request disposition for an answer its waiter no longer takes:
+/// one that arrives after the [`Request`] was dropped (or timed out), one
+/// that arrived but was not polled when it was dropped, or the session's end
+/// while the request was pending. It receives what the request would have
+/// answered, exactly once, and never an answer the waiter took. It is called
+/// synchronously, on the session's reader task or on the task dropping the
+/// waiter, outside the session's locks; it must not block or panic, and hands
+/// asynchronous work, such as CLOSE of a late HANDLE, to an owner that
+/// outlives the waiter.
+pub struct CompletionSink<T>(Arc<dyn Fn(T) + Send + Sync>);
+
+impl<T> CompletionSink<T> {
+    pub fn new(sink: impl Fn(T) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+}
+
+impl<T> Clone for CompletionSink<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for CompletionSink<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompletionSink")
+    }
+}
+
+/// Run the request's sink, if it has one, on an answer its waiter will not take.
+fn dispose(disposition: &Disposition, result: SftpResult<Packet>) {
+    let sink = disposition.lock().unwrap().take();
+    if let Some(sink) = sink {
+        sink(result);
+    }
+}
+
+/// A request's pending reply, held until its answer, or the session's end, is handed over.
+struct Pending {
+    sender: Option<oneshot::Sender<SftpResult<Packet>>>,
+    disposition: Disposition,
+}
+
+impl Pending {
+    /// Hand `result` to the waiter, or to the sink when the waiter has gone.
+    fn complete(&mut self, result: SftpResult<Packet>) {
+        if let Some(sender) = self.sender.take() {
+            if let Err(result) = sender.send(result) {
+                dispose(&self.disposition, result);
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A reply dropped unanswered is the session's end; the waiter reads the
+        // transport's recorded cause for it.
+        self.complete(Err(Error::Closed));
+    }
+}
+
+/// End every pending reply with `error`, calling no sink under the map's locks.
+fn end_pending(requests: &SharedRequests, error: &Error) {
+    let ids: Vec<_> = requests.iter().map(|entry| *entry.key()).collect();
+    for id in ids {
+        if let Some((_, mut pending)) = requests.remove(&id) {
+            pending.complete(Err(error.clone()));
+        }
+    }
+}
 
 /// An admitted request whose response remains owned until this future is awaited or dropped.
 /// It answers what the request's asynchronous method returns: `Request<Packet>`
 /// (the default) the reply packet itself.
 /// Dropping it cancels only response observation; it never retries the request.
+/// With a [`CompletionSink`] (see [`Self::with_sink`]) dropping it closes then
+/// takes: an answer already handed over goes to the sink, and the request stays
+/// pending so that a later answer does too.
 #[must_use = "await the request to observe its acknowledgement"]
 pub struct Request<T = Packet> {
     id: Option<u32>,
@@ -50,6 +128,41 @@ pub struct Request<T = Packet> {
     completed: bool,
     terminal: Arc<Mutex<Option<Error>>>,
     reply: Reply<T>,
+    disposition: Disposition,
+}
+
+impl<T: 'static> Request<T> {
+    /// Install `sink` before awaiting: every answer this request's waiter does
+    /// not take reaches it, once, as the waiter would have received it. A late
+    /// HANDLE reaches it held open, so its owner can CLOSE it through
+    /// [`RawSftpSession::close_submit`] or [`Submit::close`].
+    pub fn with_sink(self, sink: CompletionSink<SftpResult<T>>) -> Self {
+        let reply = self.reply.clone();
+        *self.disposition.lock().unwrap() = Some(Box::new(move |result: SftpResult<Packet>| {
+            (sink.0)(result.and_then(|packet| reply(packet)))
+        }));
+        self
+    }
+}
+
+impl<T> Request<T> {
+    fn has_sink(&self) -> bool {
+        self.disposition.lock().unwrap().is_some()
+    }
+
+    fn answer(&self, result: SftpResult<Packet>) -> SftpResult<T> {
+        match result {
+            Ok(packet) => (self.reply)(packet),
+            // The session ended: report its recorded cause.
+            Err(Error::Closed) => Err(self
+                .terminal
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Error::Closed)),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl<T> Future for Request<T> {
@@ -58,30 +171,38 @@ impl<T> Future for Request<T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(result) = Pin::new(&mut self.response).poll(cx) {
             self.completed = true;
-            return Poll::Ready(
-                result
-                    .unwrap_or_else(|_| {
-                        Err(self
-                            .terminal
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or(Error::Closed))
-                    })
-                    .and_then(|packet| (self.reply)(packet)),
-            );
+            return Poll::Ready(self.answer(result.unwrap_or(Err(Error::Closed))));
         }
 
         let _ = ready!(self.timeout.as_mut().poll(cx));
-        self.requests.remove(&self.id);
         self.completed = true;
+        if self.has_sink() {
+            // Close then take: an answer already handed over is the waiter's;
+            // a later one stays pending for the sink.
+            self.response.close();
+            if let Ok(result) = self.response.try_recv() {
+                return Poll::Ready(self.answer(result));
+            }
+        } else {
+            self.requests.remove(&self.id);
+        }
         Poll::Ready(Err(Error::Timeout))
     }
 }
 
 impl<T> Drop for Request<T> {
     fn drop(&mut self) {
-        if !self.completed {
+        if self.completed {
+            return;
+        }
+        if self.has_sink() {
+            // Close then take: an answer handed over and not polled goes to the
+            // sink, and a later one finds the waiter gone and goes there too.
+            self.response.close();
+            if let Ok(result) = self.response.try_recv() {
+                dispose(&self.disposition, result);
+            }
+        } else {
             self.requests.remove(&self.id);
         }
     }
@@ -94,7 +215,7 @@ pub(crate) struct SessionInner {
 
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
-        if let Some((_, sender)) = self.requests.remove(&id) {
+        if let Some((_, mut pending)) = self.requests.remove(&id) {
             let validate = if id.is_some() && self.version.is_none() {
                 Err(Error::UnexpectedPacket)
             } else if id.is_none() && self.version.is_some() {
@@ -103,8 +224,8 @@ impl SessionInner {
                 Ok(())
             };
 
-            // Ignore send error: receiver was dropped (request timed out).
-            let _ = sender.send(validate.clone().map(|_| packet));
+            // A waiter that has gone hands the answer to its sink, if any.
+            pending.complete(validate.clone().map(|_| packet));
 
             return validate;
         }
@@ -125,7 +246,7 @@ impl SessionInner {
 impl Drop for SessionInner {
     fn drop(&mut self) {
         // Wake pending requests when the transport stops.
-        self.requests.clear();
+        end_pending(&self.requests, &Error::Closed);
     }
 }
 
@@ -135,12 +256,7 @@ impl Handler for SessionInner {
     fn closed(&mut self, error: Error) {
         // New registrations either precede the driver's terminal publication
         // or are refused by send and removed when their Request is dropped.
-        self.requests.retain(|_, sender| {
-            let (replacement, _) = oneshot::channel();
-            let sender = std::mem::replace(sender, replacement);
-            let _ = sender.send(Err(error.clone()));
-            false
-        });
+        end_pending(&self.requests, &error);
     }
 
     async fn version(&mut self, packet: Version) -> Result<(), Self::Error> {
@@ -845,10 +961,14 @@ impl RawSftpSession {
             completed: true,
             terminal: self.tx.terminal.clone(),
             reply,
+            disposition: Default::default(),
         };
         match self.requests.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(tx);
+                entry.insert(Pending {
+                    sender: Some(tx),
+                    disposition: request.disposition.clone(),
+                });
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(Error::UnexpectedBehavior(
@@ -1215,8 +1335,8 @@ mod close_admission_tests {
         let reply = |packet: Packet| {
             let read = session.read_submit(&[7], 0, 4).unwrap();
             let id = read.id.unwrap();
-            let (_, sender) = session.requests.remove(&Some(id)).unwrap();
-            sender.send(Ok(packet)).unwrap();
+            let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+            pending.complete(Ok(packet));
             read
         };
         let data = |data: &[u8]| {
@@ -1247,15 +1367,13 @@ mod close_admission_tests {
         session.handles.lock().unwrap().insert(vec![128]);
         let request = session.close_submit(vec![128]).unwrap();
         let id = request.id.unwrap();
-        let (_, reply) = session.requests.remove(&Some(id)).unwrap();
-        reply
-            .send(Ok(Packet::status(
-                id,
-                StatusCode::Failure,
-                "close failed",
-                "",
-            )))
-            .unwrap();
+        let (_, mut reply) = session.requests.remove(&Some(id)).unwrap();
+        reply.complete(Ok(Packet::status(
+            id,
+            StatusCode::Failure,
+            "close failed",
+            "",
+        )));
         let result = request.await.unwrap();
         assert!(matches!(
             result,

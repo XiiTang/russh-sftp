@@ -212,7 +212,7 @@ block every request that already holds room and waits for the lock.
 
 `Driver::admission()` and `RawSftpSession::admission()` return a future that
 borrows nothing and resolves to an `Admission`: room for one packet, reserved
-through Tokio's `Sender::reserve_owned` (1.53.3 `sync/mpsc/bounded.rs:1265`).
+through Tokio's `Sender::reserve_owned` (1.54.1 `sync/mpsc/bounded.rs`).
 The existing close signal wakes it even when a full queue cannot drain;
 close/reset answers it with `Error::NotSent` carrying the first terminal cause,
 including after the receiver ends. Dropping an
@@ -243,8 +243,101 @@ no retry, timeout policy, extra queue or semaphore is added.
 Regression: `rawsession::admission_tests`
 (`an_admission_waits_for_room_and_its_request_is_never_refused_for_room`,
 `the_sessions_end_answers_a_waiting_admission`,
-`a_refused_admitted_request_returns_its_room`) and `tests/admission.rs`
+`a_refused_admitted_request_returns_its_room`,
+`a_reserved_request_is_refused_after_close_without_losing_its_handle`,
+`dropping_an_unspent_admission_returns_room_without_sending`) and `tests/admission.rs`
 (`requests_submitted_in_reserved_room_answer_what_their_methods_return`: init,
 open, a READ of the opened handle, a STATUS error and CLOSE, each in reserved
-room). On the unchanged fork they do not compile: `admission`, `Admission` and
-`submit` are absent.
+room). At the pre-W4c base ea996e85, `admission`, `Admission` and `submit`
+are absent. The File regressions inherited from ea996e85 still drive a full
+queue becoming one exact WRITE, close waking and refusing a full-queue write
+without advancing its position, and the first typed reset surviving receiver
+termination. Restoring 9f913bc's capacity-only admission body in the rebased
+File path makes the close-wake regression fail (exit 101); restoring the shared
+terminal-aware future passes it. This demonstrates why reusing the original
+W4c future unchanged would lose the new base's behavior.
+
+## Per-request completion sinks and late HANDLE ownership (W4c)
+
+Plan v23 W4c and Rule 7: an answer completed after its waiter left must reach
+its owner's disposition, never vanish, and an OPEN whose HANDLE arrives after
+its waiter left must stay closable so the abandoned open gets CLOSE. Current
+upstream `2ef937985fa965a3e1a8a83828ce7acab30719d6` was fetched and compared:
+`rawsession.rs::Request::drop` removes the pending sender, `SessionInner::reply`
+ignores a failed send to a dropped receiver, and `open`/`opendir` count a handle
+only after the waiter's own await. The rebased fork base `ea996e85` retains
+those three result-loss paths: a reply handed over but not yet polled is dropped
+with its receiver, a later reply is ignored, and a late HANDLE never enters the
+handle set, so `close_submit` refuses it and the server keeps it open.
+
+`client::CompletionSink<T>` (`CompletionSink::new(Fn(T) + Send + Sync)`) is
+installed per request with `Request::with_sink(CompletionSink<SftpResult<T>>)`
+before awaiting, on any `Request<T>` that `submit`, `close_submit` or
+`read_submit` returns. It receives what the request would have answered,
+exactly once: an answer sent after the waiter was dropped or timed out, an
+answer sent but not yet polled when the waiter was dropped (the dropping waiter
+closes then takes), or the session's end while it was pending. An answer the
+waiter takes never reaches it; a timed-out waiter with a sink still takes an
+answer already handed over. A request with a sink stays pending after its waiter
+leaves; without one, dropping it removes the pending reply as before. The sink
+runs synchronously, on the reader task or the task dropping the waiter, outside
+the session's locks, and must not block or panic.
+
+The reply's conversion, including an OPEN's registration of its HANDLE in the
+session's handle set, now runs where the answer is taken: on the waiter's poll,
+or before the sink is called. A late HANDLE therefore reaches the sink held
+open, and its owner closes it through `close_submit` or `Submit::close`. A late
+HANDLE whose request has no sink is still ignored and never registered. The
+private `Pending` reply hands every answer over through one `complete`
+checkpoint, which gives an answer whose receiver closed to the sink; dropping
+it unanswered completes it with the session's end, which the waiter reads as
+the transport's recorded cause, as before. Ending the session completes the
+pending replies after removing them from the request map, so no sink runs under
+its locks. This follows Tokio's oneshot close-then-take idiom (1.54.1
+`sync/oneshot.rs` `Receiver::close`, `try_recv`) and the shape of russh's
+`CompletionSink<T>` (W4b) and ldap3's `RawDispatch::with_late_write_sink` (W4f).
+
+Regression: `tests/completion_sink.rs`
+`answers_a_waiter_left_reach_its_sink_once_on_both_sides_of_the_handoff` (sent
+after the waiter left, sent but not polled, taken, and after a timeout; each
+reaches the sink once or, when taken, never), and
+`a_late_handle_reaches_its_sink_held_open_so_its_owner_can_close_it` (the late
+HANDLE is closed with `close_submit` and the peer receives its CLOSE; a late
+HANDLE without a sink is not registered), and
+`the_sessions_end_reaches_the_sink_of_a_request_its_waiter_left`. With the
+disposition disabled (`dispose` a no-op) all three fail (exit 101). On the
+unchanged fork they do not compile: `CompletionSink` and `with_sink` are absent.
+
+
+## Rebased W4c verification (2026-10-29)
+
+W4c is rebased onto ea996e85 (including 97a44eb's graceful drain and File
+backpressure, and ea996e85's retained terminal ownership). On macOS arm64 with
+Rust 1.97.0 and a locally generated, uncommitted Cargo lockfile (Tokio 1.54.1):
+
+- `cargo +1.97.0 test --locked --lib admission_tests`: 11 passed, exit 0,
+  covering the five admission tests and six existing CLOSE/READ admission tests.
+- `cargo +1.97.0 test --locked --lib write_capacity_tests`: 3 passed, exit 0.
+- `cargo +1.97.0 test --locked --test admission --test completion_sink
+  --test close_submit --test terminal_errors --test runtime_contract`: 17
+  passed (1 + 3 + 1 + 7 + 5), exit 0.
+- After restoring the negative controls, `cargo +1.97.0 test --locked --lib
+  client::`: 14 passed, exit 0, and `cargo +1.97.0 test --locked --test
+  completion_sink`: 3 passed, exit 0.
+- `cargo +1.97.0 clippy --all-targets --locked -- -D warnings`: exit 0.
+- `cargo +1.97.0 fmt --all --check`: exit 0.
+
+Each command ran through the machine's build-slot wrapper, using this
+worktree's target. The task-local build environment disables the configured
+sccache wrapper after it refused incremental compilation; no shared build
+configuration changed. The initial missing-lockfile refusal was resolved by
+`cargo +1.97.0 generate-lockfile` (exit 0).
+
+Negative controls on the rebased source: restoring the old W4c capacity-only
+admission makes the File close-wake test fail (exit 101); disabling `dispose`
+makes all three completion-sink tests fail (exit 101), including the peer's
+late-HANDLE CLOSE effect. Both mutations were restored byte-for-byte before
+final verification. Boundless integration and its pin are separate: existing
+raw APIs remain available, but the adapter must explicitly use the admission
+future and install per-request dispositions to gain W11f waiting and W4c late
+completion ownership.

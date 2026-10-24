@@ -6,7 +6,7 @@ pub(crate) mod runtime;
 mod session;
 
 pub use handler::Handler;
-pub use rawsession::{RawSftpSession, Submit};
+pub use rawsession::{CompletionSink, RawSftpSession, Submit};
 pub use session::SftpSession;
 
 use bytes::Bytes;
