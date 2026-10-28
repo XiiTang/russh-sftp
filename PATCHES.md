@@ -167,3 +167,29 @@ check immediate bounded abort.
 
 On macOS arm64 with consumer Rust 1.97.0: `cargo test --lib --tests`,
 `cargo clippy --lib --tests -- -D warnings` and `cargo fmt --all --check` pass.
+
+## Retain File terminal refusal while awaiting output capacity (review A R2)
+
+Start from upstream c2776c64 `client/fs/file.rs:401-415`: File reports the
+raw submission error and advances position only after submission. The fork's
+necessary difference is waiting for its bounded queue, instead of upstream's
+unbounded enqueue. That wait must preserve the existing Driver terminal
+owner's first cause and refusal, rather than inventing a BrokenPipe or waiting
+for capacity after close. The private WriteSender wraps Tokio's PollSender
+with that same terminal cause and the driver's existing close signal, now also
+signalled on read/write termination. It registers the close wake before
+checking the cause; reservation failure resolves through the retained cause.
+Driver::send_reserved still serializes final admission with termination;
+terminal refusal aborts any pending reservation. No new end owner or replay.
+
+File regressions drive a genuinely full queue on the current-thread runtime,
+then explicit close, checking its wake, typed NotSent(Closed), and unchanged
+position; a real AsyncRead reset followed by receiver/driver termination must
+remain the typed/source cause of the next File write. Both fail on 97a44eb8
+(missing close wake and generic BrokenPipe respectively). The existing
+capacity-to-WRITE regression continues to assert one packet and one position
+advance. F5's graceful drain and explicit abort/join remain unchanged.
+
+On macOS arm64 with consumer Rust 1.97.0, `cargo test --lib --tests`, strict
+lib/tests Clippy and workspace fmt pass (exit 0), including both regressions
+and the existing capacity/packet-position and graceful-drain tests.

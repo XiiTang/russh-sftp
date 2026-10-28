@@ -92,6 +92,45 @@ where
     run_with_config(stream, handler, &Config::default())
 }
 
+// A bounded readiness adapter, sharing Driver's retained terminal owner.
+// Only Driver::send_reserved admits the packet, under that owner's lock.
+pub(crate) struct WriteSender {
+    sender: tokio_util::sync::PollSender<Bytes>,
+    ended: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    terminal: Arc<Mutex<Option<error::Error>>>,
+}
+impl WriteSender {
+    pub(crate) fn abort_send(&mut self) {
+        self.sender.abort_send();
+    }
+    #[cfg(test)]
+    pub(crate) fn get_ref(&self) -> Option<&mpsc::Sender<Bytes>> {
+        self.sender.get_ref()
+    }
+    pub(crate) fn poll_reserve(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), error::Error>> {
+        // Register the terminal wake before reading the cause. Publication
+        // precedes cancellation, including when no queue capacity can change.
+        let _ = std::future::Future::poll(self.ended.as_mut(), cx);
+        let cause = self.terminal.lock().unwrap().clone();
+        if let Some(cause) = cause {
+            self.abort_send();
+            return std::task::Poll::Ready(Err(error::Error::NotSent(Arc::new(cause))));
+        }
+        self.sender.poll_reserve(cx).map_err(|_| {
+            let cause = self
+                .terminal
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(error::Error::Closed);
+            error::Error::NotSent(Arc::new(cause))
+        })
+    }
+}
+
 pub struct Driver {
     tx: mpsc::Sender<Bytes>,
     stop: CancellationToken,
@@ -119,12 +158,16 @@ impl Driver {
             }
         })
     }
-    pub(crate) fn sender(&self) -> tokio_util::sync::PollSender<Bytes> {
-        tokio_util::sync::PollSender::new(self.tx.clone())
+    pub(crate) fn sender(&self) -> WriteSender {
+        WriteSender {
+            sender: tokio_util::sync::PollSender::new(self.tx.clone()),
+            ended: Box::pin(self.closing.clone().cancelled_owned()),
+            terminal: self.terminal.clone(),
+        }
     }
     pub(crate) fn send_reserved(
         &self,
-        sender: &mut tokio_util::sync::PollSender<Bytes>,
+        sender: &mut WriteSender,
         bytes: Bytes,
     ) -> Result<(), error::Error> {
         let terminal = self.terminal.lock().unwrap();
@@ -133,6 +176,7 @@ impl Driver {
             return Err(error::Error::NotSent(Arc::new(error.clone())));
         }
         sender
+            .sender
             .send_item(bytes)
             .map_err(|_| error::Error::NotSent(Arc::new(error::Error::Closed)))
     }
@@ -172,6 +216,7 @@ where
     let stop = rc.clone();
     let closing = CancellationToken::new();
     let writer_closing = closing.clone();
+    let reader_closing = closing.clone();
     let terminal = Arc::new(Mutex::new(None));
     let read_terminal = terminal.clone();
     let write_terminal = terminal.clone();
@@ -193,6 +238,7 @@ where
             .unwrap()
             .get_or_insert(error::Error::Closed)
             .clone();
+        reader_closing.cancel();
         handler.closed(error);
         rc.cancel();
         debug!("read half of sftp stream ended");
@@ -233,6 +279,7 @@ where
             .lock()
             .unwrap()
             .get_or_insert(error::Error::Closed);
+        writer_closing.cancel();
         wc.cancel();
         debug!("write half of sftp stream ended");
     });

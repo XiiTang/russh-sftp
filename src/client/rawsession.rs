@@ -302,7 +302,7 @@ impl RawSftpSession {
         &self,
         id: Option<u32>,
         bytes: Bytes,
-        sender: Option<&mut tokio_util::sync::PollSender<Bytes>>,
+        sender: Option<&mut super::WriteSender>,
     ) -> SftpResult<Request> {
         if bytes.len().saturating_sub(4) > self.maximum_packet as usize {
             return Err(Error::Limited(
@@ -520,13 +520,13 @@ impl RawSftpSession {
     }
 
     /// Sends a borrowed write without awaiting the server's acknowledgement.
-    pub(crate) fn write_sender(&self) -> tokio_util::sync::PollSender<Bytes> {
+    pub(crate) fn write_sender(&self) -> super::WriteSender {
         self.tx.sender()
     }
 
     pub(crate) fn write_nowait_from_slice(
         &self,
-        sender: &mut tokio_util::sync::PollSender<Bytes>,
+        sender: &mut super::WriteSender,
         handle: &[u8],
         offset: u64,
         data: &[u8],

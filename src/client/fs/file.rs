@@ -147,7 +147,7 @@ struct FileState {
     f_flush: StateFn<()>,
     f_shutdown: StateFn<()>,
     write_acks: VecDeque<Request>,
-    write_sender: tokio_util::sync::PollSender<bytes::Bytes>,
+    write_sender: crate::client::WriteSender,
 }
 
 /// Provides high-level methods for interaction with a remote file.
@@ -406,8 +406,7 @@ impl AsyncWrite for File {
         let offset = self.pos;
 
         let this = self.as_mut().get_mut();
-        ready!(this.state.write_sender.poll_reserve(cx))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SFTP writer closed"))?;
+        ready!(this.state.write_sender.poll_reserve(cx)).map_err(io::Error::from)?;
         match this.session.write_nowait_from_slice(
             &mut this.state.write_sender,
             this.handle.as_slice(),
@@ -498,6 +497,119 @@ mod write_capacity_tests {
     use super::*;
     use bytes::Bytes;
     use tokio::io::AsyncReadExt;
+
+    fn features() -> Features {
+        Features {
+            hardlink: false,
+            fsync: false,
+            statvfs: false,
+            expand_path: false,
+            limits: None,
+            max_concurrent_reads: 1,
+            max_concurrent_writes: 64,
+            max_write_packet_len: 1024,
+            max_packet_len: 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_waiting_for_capacity_is_woken_and_refused_by_explicit_close() {
+        let (local, _peer) = tokio::io::duplex(1);
+        let session = Arc::new(RawSftpSession::new(local));
+        let mut file = File::new(session.clone(), vec![7], features());
+        for _ in 0..32 {
+            let write = file.write(b"x");
+            tokio::pin!(write);
+            assert_eq!(
+                match futures::poll!(&mut write) {
+                    Poll::Ready(result) => result.unwrap(),
+                    Poll::Pending => panic!("queue has capacity"),
+                },
+                1
+            );
+        }
+        let mut write = Box::pin(file.write(b"refused"));
+        // Check both readiness and the registered wake, without letting the
+        // socket writer drain any queue capacity on this current-thread runtime.
+        struct Wake(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Wake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let wake = Arc::new(Wake(std::sync::atomic::AtomicBool::new(false)));
+        let waker = std::task::Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        session.close_session().unwrap();
+        let result = write.as_mut().poll(&mut cx);
+        assert!(
+            wake.0.load(std::sync::atomic::Ordering::SeqCst),
+            "close must wake a capacity waiter"
+        );
+        let Poll::Ready(Err(error)) = result else {
+            panic!("closed File write must be refused: {result:?}")
+        };
+        assert!(
+            matches!(error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+            Some(Error::NotSent(cause)) if matches!(**cause, Error::Closed))
+        );
+        drop(write);
+        assert_eq!(file.pos, 32);
+        session.shutdown().await;
+    }
+
+    struct Reset(tokio::sync::oneshot::Receiver<()>);
+    impl AsyncRead for Reset {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            ready!(Pin::new(&mut self.0).poll(cx)).unwrap();
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "file-reset-evidence",
+            )))
+        }
+    }
+    impl AsyncWrite for Reset {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test]
+    async fn a_file_write_after_receiver_end_retains_the_first_transport_reset() {
+        let (fail, gate) = tokio::sync::oneshot::channel();
+        let session = Arc::new(RawSftpSession::new(Reset(gate)));
+        let mut file = File::new(session.clone(), vec![7], features());
+        fail.send(()).unwrap();
+        let first = file.metadata().await.unwrap_err();
+        assert!(
+            first.to_string().contains("file-reset-evidence"),
+            "{first:?}"
+        );
+        // Join both actual transport halves, so the output receiver has ended.
+        session.shutdown().await;
+        let error = file.write(b"refused").await.unwrap_err();
+        let Some(Error::NotSent(cause)) = error.get_ref().and_then(|e| e.downcast_ref::<Error>())
+        else {
+            panic!("File lost the retained transport cause: {error:?}");
+        };
+        assert!(matches!(cause.as_ref(), Error::IO(cause)
+            if cause.kind() == io::ErrorKind::ConnectionReset && cause.to_string() == "file-reset-evidence"));
+        assert_eq!(file.pos, 0);
+    }
 
     #[tokio::test]
     async fn a_file_write_waits_for_a_full_output_queue_then_sends_once() {
