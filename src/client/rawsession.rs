@@ -296,6 +296,14 @@ impl RawSftpSession {
     }
 
     fn send_bytes(&self, id: Option<u32>, bytes: Bytes) -> SftpResult<Request> {
+        self.send_bytes_reserved(id, bytes, None)
+    }
+    fn send_bytes_reserved(
+        &self,
+        id: Option<u32>,
+        bytes: Bytes,
+        sender: Option<&mut tokio_util::sync::PollSender<Bytes>>,
+    ) -> SftpResult<Request> {
         if bytes.len().saturating_sub(4) > self.maximum_packet as usize {
             return Err(Error::Limited(
                 "packet exceeds configured transport bound".into(),
@@ -329,7 +337,10 @@ impl RawSftpSession {
             }
         }
         request.completed = false;
-        self.tx.send(bytes)?;
+        match sender {
+            Some(sender) => self.tx.send_reserved(sender, bytes)?,
+            None => self.tx.send(bytes)?,
+        }
 
         Ok(request)
     }
@@ -509,8 +520,13 @@ impl RawSftpSession {
     }
 
     /// Sends a borrowed write without awaiting the server's acknowledgement.
+    pub(crate) fn write_sender(&self) -> tokio_util::sync::PollSender<Bytes> {
+        self.tx.sender()
+    }
+
     pub(crate) fn write_nowait_from_slice(
         &self,
+        sender: &mut tokio_util::sync::PollSender<Bytes>,
         handle: &[u8],
         offset: u64,
         data: &[u8],
@@ -524,7 +540,7 @@ impl RawSftpSession {
         }
 
         let id = self.use_next_id()?;
-        self.send_bytes(
+        self.send_bytes_reserved(
             Some(id),
             Bytes::try_from(WriteRef {
                 id,
@@ -532,6 +548,7 @@ impl RawSftpSession {
                 offset,
                 data,
             })?,
+            Some(sender),
         )
     }
 

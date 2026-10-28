@@ -147,6 +147,7 @@ struct FileState {
     f_flush: StateFn<()>,
     f_shutdown: StateFn<()>,
     write_acks: VecDeque<Request>,
+    write_sender: tokio_util::sync::PollSender<bytes::Bytes>,
 }
 
 /// Provides high-level methods for interaction with a remote file.
@@ -172,6 +173,7 @@ pub struct File {
 
 impl File {
     pub(crate) fn new(session: Arc<RawSftpSession>, handle: Vec<u8>, features: Features) -> Self {
+        let write_sender = session.write_sender();
         Self {
             session,
             handle,
@@ -184,6 +186,7 @@ impl File {
                 f_flush: None,
                 f_shutdown: None,
                 write_acks: VecDeque::with_capacity(features.max_concurrent_writes),
+                write_sender,
             },
             pos: 0,
             closed: false,
@@ -271,6 +274,7 @@ fn poll_drain_writes(
 
 impl Drop for File {
     fn drop(&mut self) {
+        self.state.write_sender.abort_send();
         if self.closed {
             return;
         }
@@ -401,10 +405,15 @@ impl AsyncWrite for File {
         }
         let offset = self.pos;
 
-        match self
-            .session
-            .write_nowait_from_slice(self.handle.as_slice(), offset, &buf[..len])
-        {
+        let this = self.as_mut().get_mut();
+        ready!(this.state.write_sender.poll_reserve(cx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SFTP writer closed"))?;
+        match this.session.write_nowait_from_slice(
+            &mut this.state.write_sender,
+            this.handle.as_slice(),
+            offset,
+            &buf[..len],
+        ) {
             Ok(rx) => {
                 self.pos += len as u64;
                 let pos = self.pos;
@@ -412,7 +421,10 @@ impl AsyncWrite for File {
                 self.state.write_acks.push_back(rx);
                 Poll::Ready(Ok(len))
             }
-            Err(e) => Poll::Ready(Err(e.into())),
+            Err(e) => {
+                self.state.write_sender.abort_send();
+                Poll::Ready(Err(e.into()))
+            }
         }
     }
 
@@ -478,5 +490,56 @@ impl AsyncWrite for File {
         }
 
         poll
+    }
+}
+
+#[cfg(test)]
+mod write_capacity_tests {
+    use super::*;
+    use bytes::Bytes;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_file_write_waits_for_a_full_output_queue_then_sends_once() {
+        let (local, mut peer) = tokio::io::duplex(4096);
+        let session = Arc::new(RawSftpSession::new(local));
+        let sender = session.write_sender();
+        for _ in 0..32 {
+            sender
+                .get_ref()
+                .unwrap()
+                .try_send(Bytes::from_static(b"q"))
+                .unwrap();
+        }
+        let mut file = File::new(
+            session.clone(),
+            vec![7],
+            Features {
+                hardlink: false,
+                fsync: false,
+                statvfs: false,
+                expand_path: false,
+                limits: None,
+                max_concurrent_reads: 1,
+                max_concurrent_writes: 1,
+                max_write_packet_len: 1024,
+                max_packet_len: 1024,
+            },
+        );
+        let mut write = Box::pin(file.write_all(b"body"));
+        assert!(futures::poll!(&mut write).is_pending());
+        write.await.unwrap();
+        assert_eq!(file.pos, 4);
+        let mut queued = [0; 32];
+        peer.read_exact(&mut queued).await.unwrap();
+        assert_eq!(queued, [b'q'; 32]);
+        let mut bytes = crate::utils::read_packet(&mut peer, 1024).await.unwrap();
+        let Packet::Write(packet) = Packet::try_from(&mut bytes).unwrap() else {
+            panic!("expected WRITE");
+        };
+        assert_eq!(packet.handle, [7]);
+        assert_eq!(packet.offset, 0);
+        assert_eq!(packet.data, b"body");
+        session.shutdown().await;
     }
 }

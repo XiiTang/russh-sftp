@@ -200,3 +200,27 @@ async fn duplicate_init_does_not_remove_the_original_waiter() {
     assert_eq!(first.await.unwrap().version, 3);
     session.shutdown().await;
 }
+
+#[tokio::test]
+async fn graceful_close_drains_a_full_queue_and_shuts_down_the_writer() {
+    let (stream, mut peer) = tokio::io::duplex(128);
+    let driver = client::run(stream, Handler);
+    for _ in 0..32 {
+        driver.send(bytes::Bytes::from_static(b"accepted")).unwrap();
+    }
+    driver.close();
+    assert!(matches!(
+        driver.send(bytes::Bytes::from_static(b"refused")),
+        Err(Error::NotSent(_))
+    ));
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.read_to_end(&mut bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(bytes, b"accepted".repeat(32));
+    driver.shutdown().await;
+}

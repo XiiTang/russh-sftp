@@ -138,3 +138,32 @@ Regression: `tests/runtime_contract.rs::name_reply_preserves_filename_and_longna
 decodes an independently assembled NAME packet containing ASCII, UTF-8, invalid
 UTF-8, embedded NUL and empty strings, checks both byte fields, and re-encodes
 exactly the original packet.
+
+## Restore graceful drain and high-level write backpressure (F5/F6)
+
+Start from upstream c2776c64 `src/client/rawsession.rs:278-284` and
+`src/client/mod.rs:119-139`: close/Drop queues an empty sentinel after accepted
+writes, the writer drains them, calls shutdown, then stops the reader. Restore
+that order. The necessary bounded-queue difference is closing its receiver
+through a close signal instead of try-sending a sentinel into a possibly full
+queue. No packet is admitted after close. Explicit `shutdown` retains the
+recorded Boundless abort-and-join behavior for a blocked transport; Drop and
+close_session regain upstream graceful behavior. First-error retention stays.
+
+Upstream File::poll_write never encounters transient full admission because
+its output queue is unbounded. Keep its packet/ack accounting and the fork's
+required bounded queue; use Tokio's PollSender reservation before allocating
+or dispatching the File WRITE. Ready permits enter the same terminal-locked
+admission checkpoint as ordinary requests. Raw synchronous requests retain
+explicit Limited refusal. Only the existing queue reservation is retained across a pending poll; no
+request ID or packet is created until capacity is ready.
+
+Regressions: `graceful_close_drains_a_full_queue_and_shuts_down_the_writer`
+checks all accepted bytes followed by EOF even when close starts at full capacity;
+`a_file_write_waits_for_a_full_output_queue_then_sends_once` checks Pending,
+then the single exact WRITE and byte position. The existing
+`full_and_closed_output_are_distinct_and_blocked_write_can_join` continues to
+check immediate bounded abort.
+
+On macOS arm64 with consumer Rust 1.97.0: `cargo test --lib --tests`,
+`cargo clippy --lib --tests -- -D warnings` and `cargo fmt --all --check` pass.

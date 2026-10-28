@@ -95,6 +95,7 @@ where
 pub struct Driver {
     tx: mpsc::Sender<Bytes>,
     stop: CancellationToken,
+    closing: CancellationToken,
     tasks: tokio::sync::Mutex<Vec<runtime::JoinHandle<()>>>,
     terminal: Arc<Mutex<Option<error::Error>>>,
 }
@@ -118,15 +119,33 @@ impl Driver {
             }
         })
     }
+    pub(crate) fn sender(&self) -> tokio_util::sync::PollSender<Bytes> {
+        tokio_util::sync::PollSender::new(self.tx.clone())
+    }
+    pub(crate) fn send_reserved(
+        &self,
+        sender: &mut tokio_util::sync::PollSender<Bytes>,
+        bytes: Bytes,
+    ) -> Result<(), error::Error> {
+        let terminal = self.terminal.lock().unwrap();
+        if let Some(error) = &*terminal {
+            sender.abort_send();
+            return Err(error::Error::NotSent(Arc::new(error.clone())));
+        }
+        sender
+            .send_item(bytes)
+            .map_err(|_| error::Error::NotSent(Arc::new(error::Error::Closed)))
+    }
     pub fn close(&self) {
         self.terminal
             .lock()
             .unwrap()
             .get_or_insert(error::Error::Closed);
-        self.stop.cancel();
+        self.closing.cancel();
     }
     pub async fn shutdown(&self) {
         self.close();
+        self.stop.cancel();
         for task in std::mem::take(&mut *self.tasks.lock().await) {
             let _ = task.await;
         }
@@ -151,6 +170,8 @@ where
     let rc = CancellationToken::new();
     let wc = rc.clone();
     let stop = rc.clone();
+    let closing = CancellationToken::new();
+    let writer_closing = closing.clone();
     let terminal = Arc::new(Mutex::new(None));
     let read_terminal = terminal.clone();
     let write_terminal = terminal.clone();
@@ -178,10 +199,11 @@ where
     });
 
     let writer = runtime::spawn(async move {
+        let mut draining = false;
         loop {
             select! {
                 data = rx.recv() => {
-                    let Some(data) = data else { break; };
+                    let data = data.unwrap_or_default();
                     if data.is_empty() {
                         select! { result = wr.shutdown() => {
                             if let Err(error) = result { write_terminal.lock().unwrap().get_or_insert(error.into()); }
@@ -196,6 +218,12 @@ where
                         },
                         _ = wc.cancelled() => break,
                     }
+                },
+                _ = writer_closing.cancelled(), if !draining => {
+                    // Upstream's close sentinel follows every accepted packet.
+                    // Closing the bounded receiver also works when its queue is full.
+                    rx.close();
+                    draining = true;
                 },
                 _ = wc.cancelled() => break,
             }
@@ -212,6 +240,7 @@ where
     Driver {
         tx,
         stop,
+        closing,
         tasks: tokio::sync::Mutex::new(vec![reader, writer]),
         terminal,
     }
