@@ -224,3 +224,40 @@ async fn graceful_close_drains_a_full_queue_and_shuts_down_the_writer() {
     assert_eq!(bytes, b"accepted".repeat(32));
     driver.shutdown().await;
 }
+
+#[tokio::test]
+async fn graceful_close_drains_accepted_output_while_an_unspent_admission_is_held() {
+    let (stream, mut peer) = tokio::io::duplex(128);
+    let session = RawSftpSession::new(stream);
+    let room = session.admission().await.unwrap();
+    let request = session.submit(None).stat("accepted").unwrap();
+    session.close_session().unwrap();
+
+    // Keep the peer's write half open: only the client's graceful writer
+    // shutdown can produce EOF. The unspent admission stays alive until then.
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.read_to_end(&mut bytes),
+    )
+    .await
+    .expect("graceful close must not wait for an unspent admission")
+    .unwrap();
+    let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    assert_eq!(bytes.len(), 4 + length, "exactly one accepted packet");
+    let russh_sftp::protocol::Packet::Stat(stat) =
+        russh_sftp::protocol::Packet::try_from(&mut bytes::Bytes::copy_from_slice(&bytes[4..]))
+            .unwrap()
+    else {
+        panic!("expected the accepted STAT")
+    };
+    assert_eq!(stat.path, "accepted");
+
+    // Spending the held room after EOF still passes the one terminal owner.
+    assert!(matches!(
+        session.submit(Some(room)).stat("refused"),
+        Err(Error::NotSent(cause)) if matches!(*cause, Error::Closed)
+    ));
+    assert!(matches!(request.await, Err(Error::Closed)));
+    session.shutdown().await;
+}

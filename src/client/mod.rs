@@ -257,7 +257,16 @@ where
         let mut draining = false;
         loop {
             select! {
-                data = rx.recv() => {
+                data = async {
+                    if draining {
+                        // Terminal publication excludes every later enqueue.
+                        // Drain actual packets, not unspent permits: recv()
+                        // would wait for those permits even after rx.close().
+                        rx.try_recv().ok()
+                    } else {
+                        rx.recv().await
+                    }
+                } => {
                     let data = data.unwrap_or_default();
                     if data.is_empty() {
                         select! { result = wr.shutdown() => {
@@ -276,7 +285,8 @@ where
                 },
                 _ = writer_closing.cancelled(), if !draining => {
                     // Upstream's close sentinel follows every accepted packet.
-                    // Closing the bounded receiver also works when its queue is full.
+                    // Close then drain only packets already enqueued, including
+                    // when all remaining room belongs to unspent admissions.
                     rx.close();
                     draining = true;
                 },

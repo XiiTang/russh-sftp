@@ -146,7 +146,12 @@ Start from upstream c2776c64 `src/client/rawsession.rs:278-284` and
 writes, the writer drains them, calls shutdown, then stops the reader. Restore
 that order. The necessary bounded-queue difference is closing its receiver
 through a close signal instead of try-sending a sentinel into a possibly full
-queue. No packet is admitted after close. Explicit `shutdown` retains the
+queue. After that signal, the writer drains actual enqueued packets with
+`try_recv`: an empty queue finishes the drain even if an unspent `Admission`
+still holds capacity. Tokio's `recv` otherwise waits for outstanding permits
+after receiver closure. The terminal-locked admission checkpoint guarantees
+no later enqueue can succeed. No packet is admitted after close. Explicit
+`shutdown` retains the
 recorded Boundless abort-and-join behavior for a blocked transport; Drop and
 close_session regain upstream graceful behavior. First-error retention stays.
 
@@ -160,6 +165,9 @@ request ID or packet is created until capacity is ready.
 
 Regressions: `graceful_close_drains_a_full_queue_and_shuts_down_the_writer`
 checks all accepted bytes followed by EOF even when close starts at full capacity;
+`graceful_close_drains_accepted_output_while_an_unspent_admission_is_held`
+keeps an admission through EOF on the real `close_session` path, checks exactly
+one accepted STAT, and then checks terminal refusal when spending that admission;
 `a_file_write_waits_for_a_full_output_queue_then_sends_once` checks Pending,
 then the single exact WRITE and byte position. The existing
 `full_and_closed_output_are_distinct_and_blocked_write_can_join` continues to
@@ -190,7 +198,8 @@ position; a real AsyncRead reset followed by receiver/driver termination must
 remain the typed/source cause of the next File write. Both fail on 97a44eb8
 (missing close wake and generic BrokenPipe respectively). The existing
 capacity-to-WRITE regression continues to assert one packet and one position
-advance. F5's graceful drain and explicit abort/join remain unchanged.
+advance. F5's drain-before-shutdown contract and explicit abort/join remain;
+the held-admission drain correction is documented below.
 
 On macOS arm64 with consumer Rust 1.97.0, `cargo test --lib --tests`, strict
 lib/tests Clippy and workspace fmt pass (exit 0), including both regressions
@@ -235,8 +244,9 @@ asynchronous methods, `close_submit`, `read_submit`, and `File` delegate to the
 same final admission checkpoint. File polls this same admission future before
 creating a request ID or WRITE packet, retaining upstream packet/ACK and
 position accounting and ea996e85's terminal refusal. Synchronous raw methods
-still refuse full capacity immediately. Graceful close still drains accepted
-output, and explicit shutdown still aborts and joins blocked transport tasks.
+still refuse full capacity immediately. Graceful close drains accepted
+output independently of admissions still held by callers, and explicit
+shutdown still aborts and joins blocked transport tasks.
 Cancelling a capacity wait or dropping an unspent admission sends no packet;
 no retry, timeout policy, extra queue or semaphore is added.
 
@@ -282,6 +292,13 @@ answer already handed over. A request with a sink stays pending after its waiter
 leaves; without one, dropping it removes the pending reply as before. The sink
 runs synchronously, on the reader task or the task dropping the waiter, outside
 the session's locks, and must not block or panic.
+
+An answer its waiter takes is outside the sink's custody. An adapter must
+retain a successful OPEN/OPENDIR HANDLE until its own resource publication
+succeeds. If publication refuses (including W17 memory or identity admission),
+the same retained completion/disposal owner must CLOSE it through the existing
+admission checkpoint and retain the ACK. Installing a sink alone cannot dispose
+of a taken but unpublished HANDLE; no second fork owner or sink API is needed.
 
 The reply's conversion, including an OPEN's registration of its HANDLE in the
 session's handle set, now runs where the answer is taken: on the waiter's poll,
@@ -341,3 +358,47 @@ final verification. Boundless integration and its pin are separate: existing
 raw APIs remain available, but the adapter must explicitly use the admission
 future and install per-request dispositions to gain W11f waiting and W4c late
 completion ownership.
+
+## Finish graceful drain despite held admissions (W4c review R1)
+
+At `b774ee71`, a caller could keep an unspent `Admission` alive while calling
+`RawSftpSession::close_session`. The writer closed its queue and awaited
+`recv()`, which Tokio 1.54.1 deliberately keeps pending until outstanding
+permits are released, even after all queued packets are gone. The peer could
+receive accepted bytes but never EOF. This was a regression of the rebase's
+graceful-close preservation claim.
+
+Upstream `2ef937985fa965a3e1a8a83828ce7acab30719d6` queues an empty close sentinel
+after accepted packets and shuts down without waiting for other live sender
+clones. Keep that drain-before-shutdown effect. In the existing fork writer,
+once the close signal is observed, use `try_recv` to drain actual packets and
+finish at queue emptiness. This is sound because `Driver::close` and transport
+termination publish through the same terminal lock that `Driver::send_in`
+holds through enqueue: no later packet can enter, including through a held
+permit. The writer remains the sole drain owner; no permit census, extra queue,
+semaphore, timeout or retry is added. Explicit shutdown retains abort-and-join.
+
+The real `close_session` regression
+`graceful_close_drains_accepted_output_while_an_unspent_admission_is_held`
+keeps its admission alive through peer EOF, verifies one exact accepted STAT,
+then checks `NotSent(Closed)` when spending that admission and completion of
+the accepted request with the retained terminal cause. The peer keeps its
+write half open. On `b774ee71` with only the new test added, one executed test
+fails awaiting EOF (exit 101); with the drain fix, it passes. The existing
+full-queue drain and explicit abort/join tests remain.
+
+On macOS arm64/Rust 1.97.0, through build-slot with `CARGO_INCREMENTAL` unset:
+
+- `cargo +1.97.0 test --locked --test terminal_errors graceful_close`: two
+  passed, exit 0 (the held-admission case and the original full queue).
+- `cargo +1.97.0 test --locked --test terminal_errors
+  full_and_closed_output_are_distinct_and_blocked_write_can_join`: one passed,
+  exit 0.
+- `cargo +1.97.0 test --locked --lib write_capacity_tests`: three passed, exit 0.
+- `cargo +1.97.0 clippy --all-targets --locked -- -D warnings`: exit 0.
+- `cargo +1.97.0 fmt --all --check`: exit 0.
+
+The adapter checklist also now retains custody of taken-but-unpublished HANDLEs
+through bounded CLOSE/ACK disposal. Its actual implementation and a peer test
+of publication refusal remain part of the authorized post-W17 adapter change;
+Boundless source and its pin are unchanged here.
