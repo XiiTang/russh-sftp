@@ -165,7 +165,10 @@ impl<T: 'static> Request<T> {
     pub fn with_sink(self, sink: CompletionSink<SftpResult<T>>) -> Self {
         let reply = self.reply.clone();
         *self.disposition.lock().unwrap() = Some(Box::new(move |result: SftpResult<Envelope>| {
-            (sink.0)(result.and_then(|envelope| reply(envelope.packet)))
+            match result {
+                Ok(Envelope { packet, _reply, _closing_handle }) => (sink.0)(reply(packet)),
+                Err(error) => (sink.0)(Err(error)),
+            }
         }));
         self
     }
@@ -1460,7 +1463,21 @@ mod admission_tests {
         let mut room = Box::pin(session.admission());
         assert!(room.as_mut().now_or_never().is_none());
         assert!(matches!(request.await, Err(Error::Status(_))));
-        let _room = room.await.unwrap();
+        drop(room.await.unwrap());
+        let budget = session.replies.clone();
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received = delivered.clone();
+        let request = session.submit(None).stat("sink").unwrap().with_sink(CompletionSink::new(move |result| {
+            assert!(matches!(result, Err(Error::Status(_))));
+            assert_eq!(budget.available_permits(), 0, "the original reply still owns its native place");
+            received.store(true, Ordering::Release);
+        }));
+        let id = request.id.unwrap();
+        drop(request);
+        let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+        pending.complete(Ok(Packet::status(id, StatusCode::Failure, "fixture", "")));
+        assert!(delivered.load(Ordering::Acquire));
+        assert_eq!(session.replies.available_permits(), 1);
         session.shutdown().await;
     }
 

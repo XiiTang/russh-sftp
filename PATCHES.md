@@ -406,3 +406,5 @@ Boundless source and its pin are unchanged here.
 ### Bound native request and handle populations and outgoing encoding
 
 An ordinary reply place follows its packet from registration through the unread reply or completion sink. The independent writer queue continues to gate output. A handle place covers OPEN through CLOSE, whose reply has its own capacity. Upstream checks confirmed handles against the negotiated maximum and has no independent room for handed-over replies. `reply_room_follows_the_unread_envelope` and `a_closing_handle_owns_room_outside_the_ordinary_reply_count` cover the lifetime and separate close progress. The serializer checks both frame length bases before growth, including extension data and borrowed writes.
+The callback branch keeps the native place while the original synchronous
+sink consumes its packet, as the unread reply branch keeps it through take.
