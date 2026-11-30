@@ -98,7 +98,13 @@ where
 /// Room for one packet in a session's pending output queue, reserved by
 /// [`Driver::admission`] (or [`RawSftpSession::admission`]) and spent by the
 /// one submission it is given to. Dropping it unspent returns the room.
-pub struct Admission(mpsc::OwnedPermit<Bytes>);
+pub struct Admission(mpsc::OwnedPermit<Bytes>, Option<tokio::sync::OwnedSemaphorePermit>);
+
+impl Admission {
+    pub(crate) fn take_reply(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.1.take()
+    }
+}
 
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,7 +115,7 @@ impl std::fmt::Debug for Admission {
 pub struct Driver {
     tx: mpsc::Sender<Bytes>,
     stop: CancellationToken,
-    closing: CancellationToken,
+    pub(crate) closing: CancellationToken,
     tasks: tokio::sync::Mutex<Vec<runtime::JoinHandle<()>>>,
     terminal: Arc<Mutex<Option<error::Error>>>,
 }
@@ -149,7 +155,7 @@ impl Driver {
                     if terminal.lock().unwrap().is_some() {
                         return Err(ended());
                     }
-                    Ok(Admission(permit))
+                    Ok(Admission(permit, None))
                 }
             }
         }
@@ -172,7 +178,7 @@ impl Driver {
             return Err(error::Error::NotSent(Arc::new(error.clone())));
         }
         match admission {
-            Some(Admission(permit)) if permit.same_channel_as_sender(&self.tx) => {
+            Some(Admission(permit, _)) if permit.same_channel_as_sender(&self.tx) => {
                 permit.send(bytes);
                 Ok(())
             }

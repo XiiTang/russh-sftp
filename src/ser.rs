@@ -8,6 +8,44 @@ use crate::error::Error;
 
 pub struct Serializer {
     output: BytesMut,
+    prefix: usize,
+    limit: FrameLimit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FrameLimit {
+    pub(crate) declared: u32,
+    pub(crate) peer: Option<u64>,
+}
+impl FrameLimit {
+    fn check(self, framed: usize) -> Result<(), Error> {
+        let refusal = if framed.saturating_sub(4) > self.declared as usize {
+            "packet exceeds configured transport bound"
+        } else if self.peer.is_some_and(|limit| framed as u64 > limit) {
+            "packet exceeds server limit"
+        } else {
+            return Ok(());
+        };
+        Err(Error::Client(std::sync::Arc::new(crate::client::error::Error::Limited(refusal.into()))))
+    }
+}
+impl Default for FrameLimit {
+    fn default() -> Self {
+        Self { declared: u32::MAX, peer: None }
+    }
+}
+impl Serializer {
+    fn check_append(&self, extra: usize) -> Result<(), Error> {
+        self.limit.check(self.prefix.saturating_add(self.output.len()).saturating_add(extra))
+    }
+}
+
+pub(crate) fn extension_bytes<T: serde::Serialize>(request: &str, value: &T, limit: FrameLimit) -> Result<Vec<u8>, Error> {
+    // Length, message, request ID and extension name precede this payload.
+    let mut serializer = Serializer { output: BytesMut::new(), prefix: 13 + request.len(), limit };
+    serializer.check_append(0)?;
+    value.serialize(&mut serializer)?;
+    Ok(serializer.output.to_vec())
 }
 
 /// Converts a value to an SFTP payload without packet framing.
@@ -17,6 +55,8 @@ where
 {
     let mut serializer = Serializer {
         output: BytesMut::new(),
+        prefix: 0,
+        limit: FrameLimit::default(),
     };
     value.serialize(&mut serializer)?;
     Ok(serializer.output.freeze())
@@ -27,9 +67,12 @@ pub(crate) fn to_packet_bytes<T>(r#type: u8, value: &T) -> Result<Bytes, Error>
 where
     T: serde::Serialize + ?Sized,
 {
-    let mut serializer = Serializer {
-        output: BytesMut::new(),
-    };
+    to_packet_bounded(r#type, value, FrameLimit::default())
+}
+
+pub(crate) fn to_packet_bounded<T: serde::Serialize + ?Sized>(r#type: u8, value: &T, limit: FrameLimit) -> Result<Bytes, Error> {
+    let mut serializer = Serializer { output: BytesMut::new(), prefix: 0, limit };
+    serializer.check_append(5)?;
     serializer.output.put_u32(0);
     serializer.output.put_u8(r#type);
     value.serialize(&mut serializer)?;
@@ -86,6 +129,7 @@ impl<'a> serde::Serializer for &'a mut Serializer {
     }
 
     fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        self.check_append(1)?;
         self.output.put_u8(v);
         Ok(())
     }
@@ -95,11 +139,13 @@ impl<'a> serde::Serializer for &'a mut Serializer {
     }
 
     fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        self.check_append(4)?;
         self.output.put_u32(v);
         Ok(())
     }
 
     fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        self.check_append(8)?;
         self.output.put_u64(v);
         Ok(())
     }
@@ -123,6 +169,7 @@ impl<'a> serde::Serializer for &'a mut Serializer {
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
         let len = u32::try_from(v.len())
             .map_err(|_| Error::BadMessage("data length exceeds u32".to_owned()))?;
+        self.check_append(4usize.saturating_add(v.len()))?;
         self.output.put_u32(len);
         self.output.put_slice(v);
         Ok(())
@@ -184,6 +231,7 @@ impl<'a> serde::Serializer for &'a mut Serializer {
         if let Some(len) = len {
             let len = u32::try_from(len)
                 .map_err(|_| Error::BadMessage("sequence length exceeds u32".to_owned()))?;
+            self.check_append(4)?;
             self.output.put_u32(len);
         }
 
