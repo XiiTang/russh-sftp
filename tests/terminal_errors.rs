@@ -202,6 +202,44 @@ async fn duplicate_init_does_not_remove_the_original_waiter() {
 }
 
 #[tokio::test]
+async fn wrong_direction_and_duplicate_version_keep_the_raw_peer_error() {
+    for duplicate_version in [false, true] {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let session = RawSftpSession::new(stream);
+        let mut init = Box::pin(session.init());
+        tokio::select! {
+            _ = &mut init => panic!("peer has not replied"),
+            length = peer.read_u32() => {
+                let mut bytes = vec![0; length.unwrap() as usize];
+                peer.read_exact(&mut bytes).await.unwrap();
+            }
+        }
+        let version = [0, 0, 0, 5, 2, 0, 0, 0, 3];
+        let result = if duplicate_version {
+            peer.write_all(&version).await.unwrap();
+            init.await.unwrap();
+            let request = session.submit(None).stat("pending").unwrap();
+            peer.write_all(&version).await.unwrap();
+            request.await.unwrap_err()
+        } else {
+            peer.write_all(&[0, 0, 0, 5, 1, 0, 0, 0, 3]).await.unwrap();
+            init.await.unwrap_err()
+        };
+        let Error::UnexpectedPeerPacket(cause) = result else {
+            panic!("expected direct peer packet error: {result:?}");
+        };
+        let Error::NotSent(refused) = session.admission().await.unwrap_err() else {
+            panic!("expected output refusal");
+        };
+        let Error::UnexpectedPeerPacket(retained) = refused.as_ref() else {
+            panic!("expected the peer packet error as cause");
+        };
+        assert!(Arc::ptr_eq(&cause, retained));
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn graceful_close_drains_a_full_queue_and_shuts_down_the_writer() {
     let (stream, mut peer) = tokio::io::duplex(128);
     let driver = client::run(stream, Handler);

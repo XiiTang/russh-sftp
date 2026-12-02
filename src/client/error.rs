@@ -27,6 +27,8 @@ pub enum Error {
     HandleCapacity(u64),
     /// Occurs when an unexpected packet is sent
     UnexpectedPacket,
+    /// A decoded peer packet is invalid at the raw session boundary.
+    UnexpectedPeerPacket(Arc<str>),
     /// Occurs when unexpected server behavior differs from the protocol specifition
     UnexpectedBehavior(String),
 }
@@ -98,6 +100,7 @@ impl std::fmt::Display for Error {
             Self::ReplyCapacity => f.write_str("SFTP ordinary reply capacity reached"),
             Self::HandleCapacity(maximum) => write!(f, "SFTP handle capacity reached ({maximum})"),
             Self::UnexpectedPacket => f.write_str("Unexpected packet"),
+            Self::UnexpectedPeerPacket(reason) => write!(f, "Unexpected peer packet: {reason}"),
             Self::UnexpectedBehavior(v) => f.write_str(v),
         }
     }

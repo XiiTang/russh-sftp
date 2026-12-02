@@ -244,19 +244,16 @@ pub(crate) struct SessionInner {
 
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
+        if id.is_none() && self.version.is_some() {
+            return Err(Error::UnexpectedPeerPacket("duplicate VERSION".into()));
+        }
+        if id.is_some() && self.version.is_none() && self.requests.contains_key(&id) {
+            return Err(Error::UnexpectedPeerPacket("response before VERSION".into()));
+        }
         if let Some((_, mut pending)) = self.requests.remove(&id) {
-            let validate = if id.is_some() && self.version.is_none() {
-                Err(Error::UnexpectedPacket)
-            } else if id.is_none() && self.version.is_some() {
-                Err(Error::UnexpectedBehavior("Duplicate version".to_owned()))
-            } else {
-                Ok(())
-            };
-
             // A waiter that has gone hands the answer to its sink, if any.
-            pending.complete(validate.clone().map(|_| packet));
-
-            return validate;
+            pending.complete(Ok(packet));
+            return Ok(());
         }
 
         // Reads may have been cancelled by seek, a short reply or a timeout.
@@ -265,10 +262,7 @@ impl SessionInner {
             return Ok(());
         }
 
-        Err(Error::UnexpectedBehavior(format!(
-            "Packet {:?} for unknown recipient",
-            id
-        )))
+        Err(Error::UnexpectedPeerPacket("unsolicited VERSION".into()))
     }
 }
 

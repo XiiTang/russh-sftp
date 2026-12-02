@@ -33,6 +33,28 @@ write failure, codec/truncation errors, subsequent requests, queue full/closed,
 blocked shutdown and duplicate initialization. `tests/runtime_contract.rs` retains
 wire and lifecycle regressions. No automatic retry, reconnect or replay is added.
 
+## Distinguish invalid peer packets at raw client dispatch
+
+Upstream `dc679c048fdd527def370fc5269af6f357c685c3` reports a wrong-direction
+decoded packet or duplicate or unsolicited VERSION as an unexpected behavior.
+Its reader logs the failure and remaining Requests can report a dropped
+sender. An unexpected type in a correlated request still comes from that
+request's own converter. Keep the separate classification and response paths:
+a raw invalid peer packet has a typed cause, and the existing raw Driver
+first-cause latch stores that cause before notifying Requests. Fatal VERSION
+validation leaves the pending request for that fanout. The actual first raw
+failure reaches direct Requests and later `NotSent` without copying its event.
+The response for an already-cancelled ordinary ID remains ignored. The patch
+does not change timeout, retry, cancellation of Requests, channel close or
+explicit shutdown. The transport's existing I/O error handling remains the
+same. Boundless's `ssh/sftp/native_end.rs` uses the discriminator to report
+an invalid peer packet independently of a local submission or an original
+correlated response failure.
+
+`tests/terminal_errors.rs::wrong_direction_and_duplicate_version_keep_the_raw_peer_error`
+covers the direct and admission-wrapped cause and their shared raw identity.
+The existing duplicate-init test keeps the local duplicate request refusal.
+
 ## CLOSE ownership (2026-10-02)
 
 Adapt upstream 9ec98bd0920b9b4eceeee3f3ed6e18b479b2d417: retire an open handle
