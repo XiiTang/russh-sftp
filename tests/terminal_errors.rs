@@ -240,6 +240,67 @@ async fn wrong_direction_and_duplicate_version_keep_the_raw_peer_error() {
 }
 
 #[tokio::test]
+async fn fstatvfs_uses_the_correlated_extension_decoder_and_keeps_status() {
+    use russh_sftp::protocol::{Packet, Status, StatusCode};
+
+    async fn matching_request(peer: &mut tokio::io::DuplexStream) -> u32 {
+        let length = peer.read_u32().await.unwrap();
+        let mut request = vec![0; length as usize];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[0], 200);
+        u32::from_be_bytes(request[1..5].try_into().unwrap())
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (stream, mut peer) = tokio::io::duplex(256);
+        let session = RawSftpSession::new(stream);
+        let (version, ()) = tokio::join!(session.init(), async {
+            assert_eq!(peer.read_u32().await.unwrap(), 5);
+            let mut init = [0; 5];
+            peer.read_exact(&mut init).await.unwrap();
+            peer.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).await.unwrap();
+        });
+        version.unwrap();
+
+        async fn short_reply(peer: &mut tokio::io::DuplexStream) {
+            let id = matching_request(peer).await;
+            peer.write_u32(5).await.unwrap();
+            peer.write_u8(201).await.unwrap();
+            peer.write_u32(id).await.unwrap();
+        }
+        let (limits, ()) = tokio::join!(session.limits(), short_reply(&mut peer));
+        let (fstatvfs, ()) = tokio::join!(session.fstatvfs(vec![42]), short_reply(&mut peer));
+        let (statvfs, ()) = tokio::join!(session.statvfs("file"), short_reply(&mut peer));
+        let codec_source = |error: Error| match error {
+            Error::CorrelatedProtocol(source) => source.to_string(),
+            other => panic!("expected a correlated extension codec failure: {other:?}"),
+        };
+        let limits = codec_source(limits.unwrap_err());
+        assert_eq!(limits, codec_source(fstatvfs.unwrap_err()));
+        assert_eq!(limits, codec_source(statvfs.unwrap_err()));
+        assert!(!session.is_closed());
+
+        let (status, ()) = tokio::join!(session.fstatvfs(vec![42]), async {
+            let id = matching_request(&mut peer).await;
+            let packet = Packet::from(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "status for fstatvfs".into(),
+                language_tag: "en".into(),
+            });
+            peer.write_all(&bytes::Bytes::try_from(packet).unwrap())
+                .await
+                .unwrap();
+        });
+        assert!(matches!(status, Err(Error::Status(status))
+            if status.status_code == StatusCode::Ok && status.error_message == "status for fstatvfs"));
+        session.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn graceful_close_drains_a_full_queue_and_shuts_down_the_writer() {
     let (stream, mut peer) = tokio::io::duplex(128);
     let driver = client::run(stream, Handler);

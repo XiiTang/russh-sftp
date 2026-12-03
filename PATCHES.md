@@ -55,6 +55,32 @@ correlated response failure.
 covers the direct and admission-wrapped cause and their shared raw identity.
 The existing duplicate-init test keeps the local duplicate request refusal.
 
+## Distinguish malformed correlated extension replies
+
+LIMITS and STATVFS used `decode_extension` while FSTATVFS duplicated its
+body decoding and trailing-data check. All three now use that entry. FSTATVFS
+keeps its STATUS arm, including STATUS OK as a status result. A body codec
+failure carries its original codec source in `CorrelatedProtocol`. Trailing
+bytes keep the existing correlated `UnexpectedPacket` refusal. Boundless
+uses this origin to end the affected Session without using the reply error
+as the raw transport's first cause.
+
+Upstream `dc679c04` decodes LIMITS and STATVFS after the original Request
+takes its reply. An error returns from that future. Its raw reader ends the
+transport on a frame or packet decode failure before request correlation.
+The fork keeps both error paths at their original owners and keeps the fork's
+completion sink. The correlated check adds no retry, cancel, timeout, or
+close action to the fork. In upstream and the fork a cancelled or expired
+request leaves its existing disposal to its Request and reader, and native
+termination keeps its own close and shutdown behavior. The raw fork still
+latches the first cause and preserves it through direct fanout and `NotSent`.
+
+`tests/terminal_errors.rs::fstatvfs_uses_the_correlated_extension_decoder_and_keeps_status`
+checks the marker and codec source for short LIMITS, STATVFS and FSTATVFS
+bodies, the open raw session, and the original FSTATVFS STATUS arm.
+`malformed_and_truncated_responses_retain_the_driver_reason` checks the
+separate direct and wrapped raw origin.
+
 ## CLOSE ownership (2026-10-02)
 
 Adapt upstream 9ec98bd0920b9b4eceeee3f3ed6e18b479b2d417: retire an open handle

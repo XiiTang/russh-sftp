@@ -13,6 +13,8 @@ pub enum Error {
     IO(Arc<io::Error>),
     /// A codec or protocol failure with its original cause.
     Protocol(Arc<error::Error>),
+    /// Invalid body of an extension reply already assigned to its request.
+    CorrelatedProtocol(Arc<error::Error>),
     /// Explicit local transport shutdown.
     Closed,
     /// The transport rejected this request before output admission.
@@ -92,7 +94,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Status(v) => write!(f, "{}: {}", v.status_code, v.error_message),
             Self::IO(v) => write!(f, "I/O: {v}"),
-            Self::Protocol(v) => v.fmt(f),
+            Self::Protocol(v) | Self::CorrelatedProtocol(v) => v.fmt(f),
             Self::Closed => f.write_str("SFTP session closed"),
             Self::NotSent(v) => write!(f, "SFTP request not sent: {v}"),
             Self::Timeout => f.write_str("Timeout"),
@@ -109,7 +111,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::IO(v) => Some(v.as_ref()),
-            Self::Protocol(v) => Some(v.as_ref()),
+            Self::Protocol(v) | Self::CorrelatedProtocol(v) => Some(v.as_ref()),
             Self::NotSent(v) => Some(v.as_ref()),
             _ => None,
         }

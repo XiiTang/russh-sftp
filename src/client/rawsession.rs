@@ -840,14 +840,7 @@ impl Submit<'_> {
         self.extension(extensions::FSTATVFS,
             data,
             Arc::new(|result| match result {
-                Packet::ExtendedReply(reply) => {
-                    let mut bytes = reply.data.into();
-                    let result = de::from_bytes(&mut bytes)?;
-                    if !bytes.is_empty() {
-                        return Err(Error::UnexpectedPacket);
-                    }
-                    Ok(result)
-                }
+                Packet::ExtendedReply(reply) => decode_extension(reply.data),
                 Packet::Status(status) => Err(Error::Status(status)),
                 _ => Err(Error::UnexpectedPacket),
             }),
@@ -1293,7 +1286,8 @@ impl Drop for RawSftpSession {
 
 fn decode_extension<T: serde::de::DeserializeOwned>(data: Vec<u8>) -> SftpResult<T> {
     let mut bytes = Bytes::from(data);
-    let result = de::from_bytes(&mut bytes)?;
+    let result = de::from_bytes(&mut bytes)
+        .map_err(|error| Error::CorrelatedProtocol(Arc::new(error)))?;
     if !bytes.is_empty() {
         return Err(Error::UnexpectedPacket);
     }
