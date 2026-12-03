@@ -44,7 +44,7 @@ async fn answer_stat(peer: &mut DuplexStream) -> String {
         panic!("expected STAT")
     };
     send(peer, attrs(stat.id)).await;
-    stat.path
+    stat.path.to_string()
 }
 
 async fn handshake(peer: &mut DuplexStream) {
