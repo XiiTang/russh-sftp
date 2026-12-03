@@ -456,3 +456,28 @@ Boundless source and its pin are unchanged here.
 An ordinary reply place follows its packet from registration through the unread reply or completion sink. The independent writer queue continues to gate output. A handle place covers OPEN through CLOSE, whose reply has its own capacity. Upstream checks confirmed handles against the negotiated maximum and has no independent room for handed-over replies. `reply_room_follows_the_unread_envelope` and `a_closing_handle_owns_room_outside_the_ordinary_reply_count` cover the lifetime and separate close progress. The serializer checks both frame length bases before growth, including extension data and borrowed writes.
 The callback branch keeps the native place while the original synchronous
 sink consumes its packet, as the unread reply branch keeps it through take.
+
+### Report the effective outbound client packet maximum
+
+Boundless needs the actual framed-byte cap to explain why an unsent SFTP
+request was refused and how a caller can shorten it. The bounded client
+encoder returns `PacketTooLarge { maximum }` before exceeding the smaller
+of its declared cap plus the four-byte prefix and any positive negotiated
+packet cap. Plain payload and server serialization keep their default errors.
+
+Upstream `RawSftpSession::send_bytes` at `c2776c64c27e554dda0e0304925f890833fea5b1`
+checks the already encoded packet's total byte length before registering a
+pending request or enqueuing the bytes, and returns `Limited(String)`.
+The fork's existing incremental encoder still refuses before allocating
+beyond the cap. In both cases the refused request spends no queue slot and
+sends no bytes. This patch changes only the error at that size check. It
+adds no retry and leaves the fork's existing cancellation, timeout, close,
+pending-request and permit-release paths as they were. A refused CLOSE still
+keeps the native handle because its packet is encoded before native admission.
+
+`client_frame_limit_reports_the_applied_total` covers the local and peer caps,
+the exact framed boundary and extension prefix.
+`an_oversize_packet_never_registers_and_leaves_room_for_a_fitting_request`
+checks an oversize OPENDIR followed by the first real request, a fitting STAT.
+The serializer and raw-session regressions passed in Pool on Windows
+(`rt-77be3d69edc04d30b85d4b735957bffb`, 16 passed).
