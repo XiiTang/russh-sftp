@@ -6,10 +6,14 @@ pub(crate) mod runtime;
 mod session;
 
 pub use handler::Handler;
-pub use rawsession::RawSftpSession;
+pub use rawsession::{CompletionSink, RawSftpSession, Submit};
 pub use session::SftpSession;
 
 use bytes::Bytes;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     io::{self, AsyncRead, AsyncWrite, AsyncWriteExt},
     select,
@@ -38,8 +42,7 @@ pub struct Config {
     pub max_concurrent_writes: usize,
     /// Preferred maximum size of a framed write packet. Default: 32 KiB.
     pub max_write_packet_len: u32,
-    /// Timeout in seconds for a reply to each request,
-    /// counted once the request is written to the stream. Default: 10.
+    /// Timeout in seconds for each request. Default: 10.
     pub request_timeout_secs: u64,
 }
 
@@ -67,117 +70,250 @@ where
         Packet::Name(p) => into_wrap!(handler.name(p)),
         Packet::Attrs(p) => into_wrap!(handler.attrs(p)),
         Packet::ExtendedReply(p) => into_wrap!(handler.extended_reply(p)),
-        _ => Err(error::Error::UnexpectedBehavior(
-            "A packet was received that could not be processed.".to_owned(),
+        _ => Err(error::Error::UnexpectedPeerPacket(
+            "packet is not a client response".into(),
         )),
     }
 }
 
-async fn process_handler<S, H>(stream: &mut S, handler: &mut H, cfg: &Config) -> Result<(), Error>
+async fn process_handler<S, H>(stream: &mut S, handler: &mut H, maximum: u32) -> Result<(), Error>
 where
     S: AsyncRead + Unpin,
     H: Handler + Send,
 {
-    let mut bytes = read_packet(stream, cfg.max_packet_len).await?;
+    let mut bytes = read_packet(stream, maximum).await?;
     Ok(execute_handler(&mut bytes, handler).await?)
 }
 
 /// Run processing stream as SFTP client. Is a simple handler of incoming
 /// and outgoing packets. Can be used for non-standard implementations
-pub fn run<S, H>(stream: S, handler: H) -> mpsc::UnboundedSender<Bytes>
+pub fn run<S, H>(stream: S, handler: H) -> Driver
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send + 'static,
 {
-    run_with_config(stream, handler, Config::default())
+    run_with_config(stream, handler, &Config::default())
 }
 
-/// Run processing stream as SFTP client with custom configuration
-pub fn run_with_config<S, H>(stream: S, handler: H, cfg: Config) -> mpsc::UnboundedSender<Bytes>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    H: Handler + Send + 'static,
-{
-    run_outgoing(stream, handler, cfg)
-}
+/// Room for one packet in a session's pending output queue, reserved by
+/// [`Driver::admission`] (or [`RawSftpSession::admission`]) and spent by the
+/// one submission it is given to. Dropping it unspent returns the room.
+pub struct Admission(mpsc::OwnedPermit<Bytes>, Option<tokio::sync::OwnedSemaphorePermit>);
 
-/// Packet of the write half that is told once it is written to the stream
-pub(crate) trait Outgoing: Send + 'static {
-    fn bytes(&self) -> &Bytes;
-    fn written(self);
-}
-
-impl Outgoing for Bytes {
-    fn bytes(&self) -> &Bytes {
-        self
+impl Admission {
+    pub(crate) fn take_reply(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.1.take()
     }
-
-    fn written(self) {}
 }
 
-/// Same as [`run_with_config`], but with packets that know when they are written
-pub(crate) fn run_outgoing<S, H, T>(
-    stream: S,
-    mut handler: H,
-    cfg: Config,
-) -> mpsc::UnboundedSender<T>
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission")
+    }
+}
+
+pub struct Driver {
+    tx: mpsc::Sender<Bytes>,
+    stop: CancellationToken,
+    pub(crate) closing: CancellationToken,
+    tasks: tokio::sync::Mutex<Vec<runtime::JoinHandle<()>>>,
+    terminal: Arc<Mutex<Option<error::Error>>>,
+}
+impl Driver {
+    pub fn is_closed(&self) -> bool {
+        self.stop.is_cancelled() || self.tx.is_closed()
+    }
+    pub fn send(&self, bytes: Bytes) -> Result<(), error::Error> {
+        self.send_in(None, bytes)
+    }
+    /// Wait for room for one packet in the pending output queue, without
+    /// holding anything of the caller's: the future borrows nothing. The
+    /// transport's end answers it with `NotSent` and its cause.
+    pub fn admission(
+        &self,
+    ) -> impl Future<Output = Result<Admission, error::Error>> + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        let terminal = self.terminal.clone();
+        let closing = self.closing.clone();
+        async move {
+            let ended = || {
+                error::Error::NotSent(Arc::new(
+                    terminal
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or(error::Error::Closed),
+                ))
+            };
+            // The same terminal owner wakes File and raw-request capacity waits.
+            // Prefer its published cause even when capacity is also ready.
+            select! {
+                biased;
+                _ = closing.cancelled() => Err(ended()),
+                permit = tx.reserve_owned() => {
+                    let permit = permit.map_err(|_| ended())?;
+                    if terminal.lock().unwrap().is_some() {
+                        return Err(ended());
+                    }
+                    Ok(Admission(permit, None))
+                }
+            }
+        }
+    }
+    /// Send `bytes` in the room `admission` reserved: never refused for a
+    /// full queue. The transport's end still refuses it, as it refuses
+    /// [`Self::send`].
+    pub fn send_admitted(&self, admission: Admission, bytes: Bytes) -> Result<(), error::Error> {
+        self.send_in(Some(admission), bytes)
+    }
+    pub(crate) fn send_in(
+        &self,
+        admission: Option<Admission>,
+        bytes: Bytes,
+    ) -> Result<(), error::Error> {
+        // Serialize admission with publishing termination. A successful enqueue
+        // may already have reached the wire; a refused enqueue never has.
+        let terminal = self.terminal.lock().unwrap();
+        if let Some(error) = &*terminal {
+            return Err(error::Error::NotSent(Arc::new(error.clone())));
+        }
+        match admission {
+            Some(Admission(permit, _)) if permit.same_channel_as_sender(&self.tx) => {
+                permit.send(bytes);
+                Ok(())
+            }
+            Some(_) => Err(error::Error::UnexpectedBehavior(
+                "SFTP admission belongs to another session".into(),
+            )),
+            None => self.tx.try_send(bytes).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    error::Error::Limited("SFTP pending output queue is full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    error::Error::NotSent(Arc::new(error::Error::Closed))
+                }
+            }),
+        }
+    }
+    pub fn close(&self) {
+        self.terminal
+            .lock()
+            .unwrap()
+            .get_or_insert(error::Error::Closed);
+        self.closing.cancel();
+    }
+    pub async fn shutdown(&self) {
+        self.close();
+        self.stop.cancel();
+        for task in std::mem::take(&mut *self.tasks.lock().await) {
+            let _ = task.await;
+        }
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub fn run_with_config<S, H>(stream: S, mut handler: H, config: &Config) -> Driver
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send + 'static,
-    T: Outgoing,
 {
-    let (tx, mut rx) = mpsc::unbounded_channel::<T>();
+    let (tx, mut rx) = mpsc::channel::<Bytes>(32);
+    let maximum = config.max_packet_len;
+
     let (mut rd, mut wr) = io::split(stream);
 
     let rc = CancellationToken::new();
     let wc = rc.clone();
-    {
-        runtime::spawn(async move {
-            loop {
-                select! {
-                    result = process_handler(&mut rd, &mut handler, &cfg) => {
-                        match result {
-                            Err(Error::UnexpectedEof) => break,
-                            Err(err) => {
-                                warn!("{}", err);
-                                break;
-                            },
-                            Ok(_) => (),
-                        }
-                    },
-                    _ = rc.cancelled() => break,
-                }
-            }
-
-            rc.cancel();
-            debug!("read half of sftp stream ended");
-        });
-    }
-
-    runtime::spawn(async move {
+    let stop = rc.clone();
+    let closing = CancellationToken::new();
+    let writer_closing = closing.clone();
+    let reader_closing = closing.clone();
+    let terminal = Arc::new(Mutex::new(None));
+    let read_terminal = terminal.clone();
+    let write_terminal = terminal.clone();
+    let reader = runtime::spawn(async move {
         loop {
             select! {
-                data = rx.recv() => {
-                    let Some(data) = data else { break; };
-                    if data.bytes().is_empty() {
-                        let _ = wr.shutdown().await;
+                result = process_handler(&mut rd, &mut handler, maximum) => {
+                    if let Err(err) = result {
+                        read_terminal.lock().unwrap().get_or_insert(err.into());
+                        break;
+                    }
+                },
+                _ = rc.cancelled() => break,
+            }
+        }
+
+        let error = read_terminal
+            .lock()
+            .unwrap()
+            .get_or_insert(error::Error::Closed)
+            .clone();
+        reader_closing.cancel();
+        handler.closed(error);
+        rc.cancel();
+        debug!("read half of sftp stream ended");
+    });
+
+    let writer = runtime::spawn(async move {
+        let mut draining = false;
+        loop {
+            select! {
+                data = async {
+                    if draining {
+                        // Terminal publication excludes every later enqueue.
+                        // Drain actual packets, not unspent permits: recv()
+                        // would wait for those permits even after rx.close().
+                        rx.try_recv().ok()
+                    } else {
+                        rx.recv().await
+                    }
+                } => {
+                    let data = data.unwrap_or_default();
+                    if data.is_empty() {
+                        select! { result = wr.shutdown() => {
+                            if let Err(error) = result { write_terminal.lock().unwrap().get_or_insert(error.into()); }
+                        }, _ = wc.cancelled() => {} }
                         break;
                     }
 
-                    if let Err(error) = wr.write_all(data.bytes()).await {
-                        warn!("{}", error);
-                        break;
+                    select! {
+                        result = wr.write_all(&data[..]) => if let Err(error) = result {
+                            write_terminal.lock().unwrap().get_or_insert(error.into());
+                            break;
+                        },
+                        _ = wc.cancelled() => break,
                     }
-
-                    data.written();
+                },
+                _ = writer_closing.cancelled(), if !draining => {
+                    // Upstream's close sentinel follows every accepted packet.
+                    // Close then drain only packets already enqueued, including
+                    // when all remaining room belongs to unspent admissions.
+                    rx.close();
+                    draining = true;
                 },
                 _ = wc.cancelled() => break,
             }
         }
 
+        write_terminal
+            .lock()
+            .unwrap()
+            .get_or_insert(error::Error::Closed);
+        writer_closing.cancel();
         wc.cancel();
         debug!("write half of sftp stream ended");
     });
 
-    tx
+    Driver {
+        tx,
+        stop,
+        closing,
+        tasks: tokio::sync::Mutex::new(vec![reader, writer]),
+        terminal,
+    }
 }

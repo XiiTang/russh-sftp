@@ -26,6 +26,12 @@ pub(crate) struct WriteRef<'a> {
     pub data: &'a [u8],
 }
 
+impl WriteRef<'_> {
+    pub(crate) fn encode_with_limit(self, limit: ser::FrameLimit) -> Result<Bytes, Error> {
+        ser::to_packet_bounded(SSH_FXP_WRITE, &self, limit)
+    }
+}
+
 impl TryFrom<WriteRef<'_>> for Bytes {
     type Error = Error;
 

@@ -14,9 +14,9 @@ use crate::{
         error::Error,
         rawsession::{Request, SftpResult},
         session::Features,
-        RawSftpSession,
+        Admission, RawSftpSession,
     },
-    protocol::{Packet, SftpHandle, StatusCode},
+    protocol::{Packet, StatusCode},
 };
 
 type StateFn<T> = Option<Pin<Box<dyn Future<Output = io::Result<T>> + Send + Sync + 'static>>>;
@@ -44,8 +44,6 @@ impl ReadState {
         self.pos = 0;
         self.offset = offset;
         self.eof = false;
-        // A short read near EOF must not limit later reads
-        self.chunk_len = None;
     }
 
     fn poll_read(
@@ -53,7 +51,7 @@ impl ReadState {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
         session: &RawSftpSession,
-        handle: &SftpHandle,
+        handle: &[u8],
         features: Features,
     ) -> Poll<io::Result<usize>> {
         if buf.remaining() == 0 {
@@ -105,7 +103,7 @@ impl ReadState {
     fn request(
         &mut self,
         session: &RawSftpSession,
-        handle: &SftpHandle,
+        handle: &[u8],
         features: Features,
     ) -> io::Result<()> {
         let max_len = features.max_packet_len.saturating_sub(READ_OVERHEAD_LENGTH) as u64;
@@ -149,6 +147,7 @@ struct FileState {
     f_flush: StateFn<()>,
     f_shutdown: StateFn<()>,
     write_acks: VecDeque<Request>,
+    f_write: StateFn<Admission>,
 }
 
 /// Provides high-level methods for interaction with a remote file.
@@ -165,7 +164,7 @@ struct FileState {
 /// request the actual file size from the remote server.
 pub struct File {
     session: Arc<RawSftpSession>,
-    handle: SftpHandle,
+    handle: Vec<u8>,
     state: FileState,
     pos: u64,
     closed: bool,
@@ -173,11 +172,7 @@ pub struct File {
 }
 
 impl File {
-    pub(crate) fn new(
-        session: Arc<RawSftpSession>,
-        handle: SftpHandle,
-        features: Features,
-    ) -> Self {
+    pub(crate) fn new(session: Arc<RawSftpSession>, handle: Vec<u8>, features: Features) -> Self {
         Self {
             session,
             handle,
@@ -190,6 +185,7 @@ impl File {
                 f_flush: None,
                 f_shutdown: None,
                 write_acks: VecDeque::with_capacity(features.max_concurrent_writes),
+                f_write: None,
             },
             pos: 0,
             closed: false,
@@ -199,13 +195,13 @@ impl File {
 
     /// Queries metadata about the remote file.
     pub async fn metadata(&self) -> SftpResult<Metadata> {
-        Ok(self.session.fstat(self.handle.clone()).await?.attrs)
+        Ok(self.session.fstat(self.handle.as_slice()).await?.attrs)
     }
 
     /// Sets metadata for a remote file.
     pub async fn set_metadata(&self, metadata: Metadata) -> SftpResult<()> {
         self.session
-            .fsetstat(self.handle.clone(), metadata)
+            .fsetstat(self.handle.as_slice(), metadata)
             .await
             .map(|_| ())
     }
@@ -219,7 +215,7 @@ impl File {
             return Ok(());
         }
 
-        self.session.fsync(self.handle.clone()).await.map(|_| ())
+        self.session.fsync(self.handle.as_slice()).await.map(|_| ())
     }
 
     /// Closes the file waiting for all pending writes and the close itself
@@ -277,11 +273,12 @@ fn poll_drain_writes(
 
 impl Drop for File {
     fn drop(&mut self) {
+        self.state.f_write = None;
         if self.closed {
             return;
         }
 
-        let _ = self.session.close_nowait(std::mem::take(&mut self.handle));
+        let _ = self.session.close_submit(std::mem::take(&mut self.handle));
     }
 }
 
@@ -380,7 +377,7 @@ impl AsyncWrite for File {
         let packet_write_len = self
             .features
             .max_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.as_bytes().len() as u32)
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
             as usize;
         let server_write_len = self
             .features
@@ -391,7 +388,7 @@ impl AsyncWrite for File {
         let preferred_write_len = self
             .features
             .max_write_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.as_bytes().len() as u32)
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
             .max(1) as usize;
 
         let len = buf
@@ -407,10 +404,20 @@ impl AsyncWrite for File {
         }
         let offset = self.pos;
 
-        match self
-            .session
-            .write_nowait_from_slice(self.handle.as_bytes(), offset, &buf[..len])
-        {
+        let this = self.as_mut().get_mut();
+        let pending = this.state.f_write.get_or_insert_with(|| {
+            let admission = this.session.admission();
+            Box::pin(async move { admission.await.map_err(io::Error::from) })
+        });
+        let admission = ready!(pending.as_mut().poll(cx));
+        this.state.f_write = None;
+        let admission = admission?;
+        match this.session.write_nowait_from_slice(
+            admission,
+            this.handle.as_slice(),
+            offset,
+            &buf[..len],
+        ) {
             Ok(rx) => {
                 self.pos += len as u64;
                 let pos = self.pos;
@@ -468,7 +475,7 @@ impl AsyncWrite for File {
 
                 let request = self
                     .session
-                    .close_nowait(self.handle.clone())
+                    .close_submit(self.handle.clone())
                     .map_err(io::Error::from)?;
                 // The handle is invalid once CLOSE is sent, even if its reply is lost.
                 self.closed = true;
@@ -484,5 +491,166 @@ impl AsyncWrite for File {
         }
 
         poll
+    }
+}
+
+#[cfg(test)]
+mod write_capacity_tests {
+    use super::*;
+
+    fn features() -> Features {
+        Features {
+            hardlink: false,
+            fsync: false,
+            statvfs: false,
+            expand_path: false,
+            limits: None,
+            max_concurrent_reads: 1,
+            max_concurrent_writes: 64,
+            max_write_packet_len: 1024,
+            max_packet_len: 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_waiting_for_capacity_is_woken_and_refused_by_explicit_close() {
+        let (local, _peer) = tokio::io::duplex(1);
+        let session = Arc::new(RawSftpSession::new(local));
+        let mut file = File::new(session.clone(), vec![7], features());
+        for _ in 0..32 {
+            let write = file.write(b"x");
+            tokio::pin!(write);
+            assert_eq!(
+                match futures::poll!(&mut write) {
+                    Poll::Ready(result) => result.unwrap(),
+                    Poll::Pending => panic!("queue has capacity"),
+                },
+                1
+            );
+        }
+        let mut write = Box::pin(file.write(b"refused"));
+        // Check both readiness and the registered wake, without letting the
+        // socket writer drain any queue capacity on this current-thread runtime.
+        struct Wake(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Wake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let wake = Arc::new(Wake(std::sync::atomic::AtomicBool::new(false)));
+        let waker = std::task::Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        session.close_session().unwrap();
+        let result = write.as_mut().poll(&mut cx);
+        assert!(
+            wake.0.load(std::sync::atomic::Ordering::SeqCst),
+            "close must wake a capacity waiter"
+        );
+        let Poll::Ready(Err(error)) = result else {
+            panic!("closed File write must be refused: {result:?}")
+        };
+        assert!(
+            matches!(error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+            Some(Error::NotSent(cause)) if matches!(**cause, Error::Closed))
+        );
+        drop(write);
+        assert_eq!(file.pos, 32);
+        session.shutdown().await;
+    }
+
+    struct Reset(tokio::sync::oneshot::Receiver<()>);
+    impl AsyncRead for Reset {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            ready!(Pin::new(&mut self.0).poll(cx)).unwrap();
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "file-reset-evidence",
+            )))
+        }
+    }
+    impl AsyncWrite for Reset {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test]
+    async fn a_file_write_after_receiver_end_retains_the_first_transport_reset() {
+        let (fail, gate) = tokio::sync::oneshot::channel();
+        let session = Arc::new(RawSftpSession::new(Reset(gate)));
+        let mut file = File::new(session.clone(), vec![7], features());
+        fail.send(()).unwrap();
+        let first = file.metadata().await.unwrap_err();
+        assert!(
+            first.to_string().contains("file-reset-evidence"),
+            "{first:?}"
+        );
+        // Join both actual transport halves, so the output receiver has ended.
+        session.shutdown().await;
+        let error = file.write(b"refused").await.unwrap_err();
+        let Some(Error::NotSent(cause)) = error.get_ref().and_then(|e| e.downcast_ref::<Error>())
+        else {
+            panic!("File lost the retained transport cause: {error:?}");
+        };
+        assert!(matches!(cause.as_ref(), Error::IO(cause)
+            if cause.kind() == io::ErrorKind::ConnectionReset && cause.to_string() == "file-reset-evidence"));
+        assert_eq!(file.pos, 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_write_waits_for_a_full_output_queue_then_sends_once() {
+        let (local, mut peer) = tokio::io::duplex(4096);
+        let session = Arc::new(RawSftpSession::new(local));
+        for _ in 0..32 {
+            drop(session.submit(None).stat("queued").unwrap());
+        }
+        let mut file = File::new(
+            session.clone(),
+            vec![7],
+            Features {
+                hardlink: false,
+                fsync: false,
+                statvfs: false,
+                expand_path: false,
+                limits: None,
+                max_concurrent_reads: 1,
+                max_concurrent_writes: 1,
+                max_write_packet_len: 1024,
+                max_packet_len: 1024,
+            },
+        );
+        let mut write = Box::pin(file.write_all(b"body"));
+        assert!(futures::poll!(&mut write).is_pending());
+        write.await.unwrap();
+        assert_eq!(file.pos, 4);
+        for _ in 0..32 {
+            let mut bytes = crate::utils::read_packet(&mut peer, 1024).await.unwrap();
+            assert!(matches!(
+                Packet::try_from(&mut bytes).unwrap(),
+                Packet::Stat(_)
+            ));
+        }
+        let mut bytes = crate::utils::read_packet(&mut peer, 1024).await.unwrap();
+        let Packet::Write(packet) = Packet::try_from(&mut bytes).unwrap() else {
+            panic!("expected WRITE");
+        };
+        assert_eq!(packet.handle.as_bytes(), [7]);
+        assert_eq!(packet.offset, 0);
+        assert_eq!(packet.data, b"body");
+        session.shutdown().await;
     }
 }

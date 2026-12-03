@@ -41,7 +41,8 @@ pub use self::{
     extended::{Extended, ExtendedReply},
     file::File,
     file_attrs::{
-        FileAttr, FileAttributes, FileMode, FilePermissionFlags, FilePermissions, FileType,
+        ExtendedAttribute, FileAttr, FileAttributes, FileMode, FilePermissionFlags,
+        FilePermissions, FileType,
     },
     fsetstat::FSetStat,
     fstat::Fstat,
@@ -63,7 +64,7 @@ pub use self::{
     stat::Stat,
     status::{Status, StatusCode},
     symlink::Symlink,
-    version::Version,
+    version::{Extension, Version},
     write::Write,
 };
 
@@ -244,6 +245,9 @@ impl TryFrom<&mut Bytes> for Packet {
             _ => return Err(Error::BadMessage("unknown type".to_owned())),
         };
 
+        if !bytes.is_empty() {
+            return Err(Error::BadMessage("trailing SFTP packet data".into()));
+        }
         Ok(request)
     }
 }
@@ -253,34 +257,40 @@ impl TryFrom<Packet> for Bytes {
 
     /// Encodes length, type and payload into a single buffer.
     fn try_from(packet: Packet) -> Result<Self, Self::Error> {
-        match packet {
-            Packet::Init(packet) => ser::to_packet_bytes(SSH_FXP_INIT, &packet),
-            Packet::Version(packet) => ser::to_packet_bytes(SSH_FXP_VERSION, &packet),
-            Packet::Open(packet) => ser::to_packet_bytes(SSH_FXP_OPEN, &packet),
-            Packet::Close(packet) => ser::to_packet_bytes(SSH_FXP_CLOSE, &packet),
-            Packet::Read(packet) => ser::to_packet_bytes(SSH_FXP_READ, &packet),
-            Packet::Write(packet) => ser::to_packet_bytes(SSH_FXP_WRITE, &packet),
-            Packet::Lstat(packet) => ser::to_packet_bytes(SSH_FXP_LSTAT, &packet),
-            Packet::Fstat(packet) => ser::to_packet_bytes(SSH_FXP_FSTAT, &packet),
-            Packet::SetStat(packet) => ser::to_packet_bytes(SSH_FXP_SETSTAT, &packet),
-            Packet::FSetStat(packet) => ser::to_packet_bytes(SSH_FXP_FSETSTAT, &packet),
-            Packet::OpenDir(packet) => ser::to_packet_bytes(SSH_FXP_OPENDIR, &packet),
-            Packet::ReadDir(packet) => ser::to_packet_bytes(SSH_FXP_READDIR, &packet),
-            Packet::Remove(packet) => ser::to_packet_bytes(SSH_FXP_REMOVE, &packet),
-            Packet::MkDir(packet) => ser::to_packet_bytes(SSH_FXP_MKDIR, &packet),
-            Packet::RmDir(packet) => ser::to_packet_bytes(SSH_FXP_RMDIR, &packet),
-            Packet::RealPath(packet) => ser::to_packet_bytes(SSH_FXP_REALPATH, &packet),
-            Packet::Stat(packet) => ser::to_packet_bytes(SSH_FXP_STAT, &packet),
-            Packet::Rename(packet) => ser::to_packet_bytes(SSH_FXP_RENAME, &packet),
-            Packet::ReadLink(packet) => ser::to_packet_bytes(SSH_FXP_READLINK, &packet),
-            Packet::Symlink(packet) => ser::to_packet_bytes(SSH_FXP_SYMLINK, &packet),
-            Packet::Status(packet) => ser::to_packet_bytes(SSH_FXP_STATUS, &packet),
-            Packet::Handle(packet) => ser::to_packet_bytes(SSH_FXP_HANDLE, &packet),
-            Packet::Data(packet) => ser::to_packet_bytes(SSH_FXP_DATA, &packet),
-            Packet::Name(packet) => ser::to_packet_bytes(SSH_FXP_NAME, &packet),
-            Packet::Attrs(packet) => ser::to_packet_bytes(SSH_FXP_ATTRS, &packet),
-            Packet::Extended(packet) => ser::to_packet_bytes(SSH_FXP_EXTENDED, &packet),
-            Packet::ExtendedReply(packet) => ser::to_packet_bytes(SSH_FXP_EXTENDED_REPLY, &packet),
+        packet.encode_with_limit(ser::FrameLimit::default())
+    }
+}
+
+impl Packet {
+    pub(crate) fn encode_with_limit(self, limit: ser::FrameLimit) -> Result<Bytes, crate::error::Error> {
+        match self {
+            Packet::Init(packet) => ser::to_packet_bounded(SSH_FXP_INIT, &packet, limit),
+            Packet::Version(packet) => ser::to_packet_bounded(SSH_FXP_VERSION, &packet, limit),
+            Packet::Open(packet) => ser::to_packet_bounded(SSH_FXP_OPEN, &packet, limit),
+            Packet::Close(packet) => ser::to_packet_bounded(SSH_FXP_CLOSE, &packet, limit),
+            Packet::Read(packet) => ser::to_packet_bounded(SSH_FXP_READ, &packet, limit),
+            Packet::Write(packet) => ser::to_packet_bounded(SSH_FXP_WRITE, &packet, limit),
+            Packet::Lstat(packet) => ser::to_packet_bounded(SSH_FXP_LSTAT, &packet, limit),
+            Packet::Fstat(packet) => ser::to_packet_bounded(SSH_FXP_FSTAT, &packet, limit),
+            Packet::SetStat(packet) => ser::to_packet_bounded(SSH_FXP_SETSTAT, &packet, limit),
+            Packet::FSetStat(packet) => ser::to_packet_bounded(SSH_FXP_FSETSTAT, &packet, limit),
+            Packet::OpenDir(packet) => ser::to_packet_bounded(SSH_FXP_OPENDIR, &packet, limit),
+            Packet::ReadDir(packet) => ser::to_packet_bounded(SSH_FXP_READDIR, &packet, limit),
+            Packet::Remove(packet) => ser::to_packet_bounded(SSH_FXP_REMOVE, &packet, limit),
+            Packet::MkDir(packet) => ser::to_packet_bounded(SSH_FXP_MKDIR, &packet, limit),
+            Packet::RmDir(packet) => ser::to_packet_bounded(SSH_FXP_RMDIR, &packet, limit),
+            Packet::RealPath(packet) => ser::to_packet_bounded(SSH_FXP_REALPATH, &packet, limit),
+            Packet::Stat(packet) => ser::to_packet_bounded(SSH_FXP_STAT, &packet, limit),
+            Packet::Rename(packet) => ser::to_packet_bounded(SSH_FXP_RENAME, &packet, limit),
+            Packet::ReadLink(packet) => ser::to_packet_bounded(SSH_FXP_READLINK, &packet, limit),
+            Packet::Symlink(packet) => ser::to_packet_bounded(SSH_FXP_SYMLINK, &packet, limit),
+            Packet::Status(packet) => ser::to_packet_bounded(SSH_FXP_STATUS, &packet, limit),
+            Packet::Handle(packet) => ser::to_packet_bounded(SSH_FXP_HANDLE, &packet, limit),
+            Packet::Data(packet) => ser::to_packet_bounded(SSH_FXP_DATA, &packet, limit),
+            Packet::Name(packet) => ser::to_packet_bounded(SSH_FXP_NAME, &packet, limit),
+            Packet::Attrs(packet) => ser::to_packet_bounded(SSH_FXP_ATTRS, &packet, limit),
+            Packet::Extended(packet) => ser::to_packet_bounded(SSH_FXP_EXTENDED, &packet, limit),
+            Packet::ExtendedReply(packet) => ser::to_packet_bounded(SSH_FXP_EXTENDED_REPLY, &packet, limit),
         }
     }
 }

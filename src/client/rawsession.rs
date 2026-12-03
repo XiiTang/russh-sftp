@@ -1,94 +1,237 @@
 use bytes::Bytes;
 use dashmap::DashMap as HashMap;
 use std::{
+    collections::HashMap as HandleMap,
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot},
+    sync::{oneshot, OwnedSemaphorePermit, Semaphore},
 };
 
-use super::{error::Error, runtime, Handler, Outgoing};
+use super::{error::Error, runtime, Admission, Handler};
 use crate::{
-    client::{run_outgoing, Config},
+    client::{run_with_config, Config},
     de,
     extensions::{
-        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension,
-        PosixRenameExtension, Statvfs, StatvfsExtension,
+        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension, Statvfs,
+        StatvfsExtension,
     },
     protocol::{
         Attrs, Close, Data, Extended, ExtendedReply, FSetStat, FileAttributes, Fstat, Handle, Init,
         Lstat, MkDir, Name, Open, OpenDir, OpenFlags, Packet, Read, ReadDir, ReadLink, RealPath,
-        Remove, Rename, RmDir, SetStat, SftpHandle, SftpString, Stat, Status, StatusCode, Symlink,
-        Version, Write, WriteRef,
+        Remove, Rename, RmDir, SetStat, Stat, Status, StatusCode, Symlink, SftpString, Version, Write,
+        WriteRef,
     },
 };
 
 pub type SftpResult<T> = Result<T, Error>;
-type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
-type Timeout = Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>;
+type SharedRequests = HashMap<Option<u32>, Pending>;
+/// What a request's reply packet answers, as its asynchronous method returns it.
+type Reply<T> = Arc<dyn Fn(Packet) -> SftpResult<T> + Send + Sync>;
+/// A request's sink, shared by its pending reply and its waiter until one of
+/// them holds an answer the waiter will not take.
+type Disposition = Arc<Mutex<Option<Box<dyn FnOnce(SftpResult<Envelope>) + Send>>>>;
 
-/// Packet in the write queue. Once written it starts the response timer
-/// of its request, so the time spent in the queue is not counted
-#[derive(Default)]
-struct Queued {
-    bytes: Bytes,
-    timeout: Duration,
-    written: Arc<AtomicUsize>,
-    deadline: Option<oneshot::Sender<Timeout>>,
+const REPLY_CAPACITY: usize = 128;
+const HANDLE_CAPACITY: u64 = 128;
+
+struct HandleSlot(Arc<AtomicUsize>);
+impl Drop for HandleSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
-impl Outgoing for Queued {
-    fn bytes(&self) -> &Bytes {
-        &self.bytes
+// A reply stays resident after its removal from the pending map, until
+// the original waiter or its completion sink takes or disposes it.
+struct Envelope {
+    packet: Packet,
+    _reply: Option<OwnedSemaphorePermit>,
+    _closing_handle: Option<Arc<HandleSlot>>,
+}
+
+/// A per-request disposition for an answer its waiter no longer takes:
+/// one that arrives after the [`Request`] was dropped (or timed out), one
+/// that arrived but was not polled when it was dropped, or the session's end
+/// while the request was pending. It receives what the request would have
+/// answered, exactly once, and never an answer the waiter took. It is called
+/// synchronously, on the session's reader task or on the task dropping the
+/// waiter, outside the session's locks; it must not block or panic, and hands
+/// asynchronous work, such as CLOSE of a late HANDLE, to an owner that
+/// outlives the waiter.
+pub struct CompletionSink<T>(Arc<dyn Fn(T) + Send + Sync>);
+
+impl<T> CompletionSink<T> {
+    pub fn new(sink: impl Fn(T) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
     }
+}
 
-    fn written(self) {
-        self.written.fetch_add(1, Ordering::Relaxed);
+impl<T> Clone for CompletionSink<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
-        if let Some(deadline) = self.deadline {
-            let timeout = runtime::timeout(self.timeout, std::future::pending());
-            let _ = deadline.send(Box::pin(timeout));
+impl<T> std::fmt::Debug for CompletionSink<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompletionSink")
+    }
+}
+
+/// Run the request's sink, if it has one, on an answer its waiter will not take.
+fn dispose(disposition: &Disposition, result: SftpResult<Envelope>) {
+    let sink = disposition.lock().unwrap().take();
+    if let Some(sink) = sink {
+        sink(result);
+    }
+}
+
+/// A request's pending reply, held until its answer, or the session's end, is handed over.
+struct Pending {
+    sender: Option<oneshot::Sender<SftpResult<Envelope>>>,
+    reply: Option<OwnedSemaphorePermit>,
+    handle: Option<Arc<HandleSlot>>,
+    disposition: Disposition,
+}
+
+impl Pending {
+    /// Hand `result` to the waiter, or to the sink when the waiter has gone.
+    fn complete(&mut self, result: SftpResult<Packet>) {
+        if let Some(sender) = self.sender.take() {
+            let result = result.map(|packet| Envelope {
+                packet,
+                _reply: self.reply.take(),
+                _closing_handle: self.handle.take(),
+            });
+            if let Err(result) = sender.send(result) {
+                dispose(&self.disposition, result);
+            }
         }
     }
 }
 
-pub(crate) struct Request {
-    id: Option<u32>,
-    requests: Arc<SharedRequests>,
-    response: oneshot::Receiver<SftpResult<Packet>>,
-    timeout: Timeout,
-    completed: bool,
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A reply dropped unanswered is the session's end; the waiter reads the
+        // transport's recorded cause for it.
+        self.complete(Err(Error::Closed));
+    }
 }
 
-impl Future for Request {
-    type Output = SftpResult<Packet>;
+/// End every pending reply with `error`, calling no sink under the map's locks.
+fn end_pending(requests: &SharedRequests, error: &Error) {
+    let ids: Vec<_> = requests.iter().map(|entry| *entry.key()).collect();
+    for id in ids {
+        if let Some((_, mut pending)) = requests.remove(&id) {
+            pending.complete(Err(error.clone()));
+        }
+    }
+}
+
+/// An admitted request whose response remains owned until this future is awaited or dropped.
+/// It answers what the request's asynchronous method returns: `Request<Packet>`
+/// (the default) the reply packet itself.
+/// Dropping it cancels only response observation; it never retries the request.
+/// With a [`CompletionSink`] (see [`Self::with_sink`]) dropping it closes then
+/// takes: an answer already handed over goes to the sink, and the request stays
+/// pending so that a later answer does too.
+#[must_use = "await the request to observe its acknowledgement"]
+pub struct Request<T = Packet> {
+    id: Option<u32>,
+    requests: Arc<SharedRequests>,
+    response: oneshot::Receiver<SftpResult<Envelope>>,
+    timeout: Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>,
+    completed: bool,
+    closing_handle: bool,
+    terminal: Arc<Mutex<Option<Error>>>,
+    reply: Reply<T>,
+    disposition: Disposition,
+}
+
+impl<T: 'static> Request<T> {
+    /// Install `sink` before awaiting: every answer this request's waiter does
+    /// not take reaches it, once, as the waiter would have received it. A late
+    /// HANDLE reaches it held open, so its owner can CLOSE it through
+    /// [`RawSftpSession::close_submit`] or [`Submit::close`].
+    pub fn with_sink(self, sink: CompletionSink<SftpResult<T>>) -> Self {
+        let reply = self.reply.clone();
+        *self.disposition.lock().unwrap() = Some(Box::new(move |result: SftpResult<Envelope>| {
+            match result {
+                Ok(Envelope { packet, _reply, _closing_handle }) => (sink.0)(reply(packet)),
+                Err(error) => (sink.0)(Err(error)),
+            }
+        }));
+        self
+    }
+}
+
+impl<T> Request<T> {
+    fn has_sink(&self) -> bool {
+        self.disposition.lock().unwrap().is_some()
+    }
+
+    fn answer(&self, result: SftpResult<Envelope>) -> SftpResult<T> {
+        match result {
+            Ok(envelope) => (self.reply)(envelope.packet),
+            // The session ended: report its recorded cause.
+            Err(Error::Closed) => Err(self
+                .terminal
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Error::Closed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl<T> Future for Request<T> {
+    type Output = SftpResult<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(result) = Pin::new(&mut self.response).poll(cx) {
             self.completed = true;
-            return Poll::Ready(
-                result.unwrap_or_else(|_| Err(Error::UnexpectedBehavior("sender dropped".into()))),
-            );
+            return Poll::Ready(self.answer(result.unwrap_or(Err(Error::Closed))));
         }
 
         let _ = ready!(self.timeout.as_mut().poll(cx));
-        self.requests.remove(&self.id);
         self.completed = true;
+        if self.has_sink() {
+            // Close then take: an answer already handed over is the waiter's;
+            // a later one stays pending for the sink.
+            self.response.close();
+            if let Ok(result) = self.response.try_recv() {
+                return Poll::Ready(self.answer(result));
+            }
+        } else if !self.closing_handle {
+            self.requests.remove(&self.id);
+        }
         Poll::Ready(Err(Error::Timeout))
     }
 }
 
-impl Drop for Request {
+impl<T> Drop for Request<T> {
     fn drop(&mut self) {
-        if !self.completed {
+        if self.completed {
+            return;
+        }
+        if self.has_sink() {
+            // Close then take: an answer handed over and not polled goes to the
+            // sink, and a later one finds the waiter gone and goes there too.
+            self.response.close();
+            if let Ok(result) = self.response.try_recv() {
+                dispose(&self.disposition, result);
+            }
+        } else if !self.closing_handle {
             self.requests.remove(&self.id);
         }
     }
@@ -97,24 +240,20 @@ impl Drop for Request {
 pub(crate) struct SessionInner {
     version: Option<u32>,
     requests: Arc<SharedRequests>,
-    closed: Arc<AtomicBool>,
 }
 
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
-        if let Some((_, sender)) = self.requests.remove(&id) {
-            let validate = if id.is_some() && self.version.is_none() {
-                Err(Error::UnexpectedPacket)
-            } else if id.is_none() && self.version.is_some() {
-                Err(Error::UnexpectedBehavior("Duplicate version".to_owned()))
-            } else {
-                Ok(())
-            };
-
-            // Ignore send error: receiver was dropped (request timed out).
-            let _ = sender.send(validate.clone().map(|_| packet));
-
-            return validate;
+        if id.is_none() && self.version.is_some() {
+            return Err(Error::UnexpectedPeerPacket("duplicate VERSION".into()));
+        }
+        if id.is_some() && self.version.is_none() && self.requests.contains_key(&id) {
+            return Err(Error::UnexpectedPeerPacket("response before VERSION".into()));
+        }
+        if let Some((_, mut pending)) = self.requests.remove(&id) {
+            // A waiter that has gone hands the answer to its sink, if any.
+            pending.complete(Ok(packet));
+            return Ok(());
         }
 
         // Reads may have been cancelled by seek, a short reply or a timeout.
@@ -123,23 +262,25 @@ impl SessionInner {
             return Ok(());
         }
 
-        Err(Error::UnexpectedBehavior(format!(
-            "Packet {:?} for unknown recipient",
-            id
-        )))
+        Err(Error::UnexpectedPeerPacket("unsolicited VERSION".into()))
     }
 }
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        // Wake pending requests when the transport stops and refuse new ones.
-        self.closed.store(true, Ordering::SeqCst);
-        self.requests.clear();
+        // Wake pending requests when the transport stops.
+        end_pending(&self.requests, &Error::Closed);
     }
 }
 
 impl Handler for SessionInner {
     type Error = Error;
+
+    fn closed(&mut self, error: Error) {
+        // New registrations either precede the driver's terminal publication
+        // or are refused by send and removed when their Request is dropped.
+        end_pending(&self.requests, &error);
+    }
 
     async fn version(&mut self, packet: Version) -> Result<(), Self::Error> {
         let version = packet.version;
@@ -197,14 +338,15 @@ impl From<LimitsExtension> for Limits {
 /// then the packet is returned as Ok in other error cases
 /// the packet is stored as Err.
 pub struct RawSftpSession {
-    tx: mpsc::UnboundedSender<Queued>,
-    written: Arc<AtomicUsize>,
+    tx: super::Driver,
     requests: Arc<SharedRequests>,
-    closed: Arc<AtomicBool>,
-    next_req_id: AtomicU32,
-    handles: AtomicU32,
-    timeout: AtomicU32,
+    next_req_id: AtomicU64,
+    handles: Arc<Mutex<HandleMap<Vec<u8>, Arc<HandleSlot>>>>,
+    handle_count: Arc<AtomicUsize>,
+    replies: Arc<Semaphore>,
+    timeout: AtomicU64,
     limits: Limits,
+    maximum_packet: u32,
 }
 
 macro_rules! into_with_status {
@@ -227,17 +369,502 @@ macro_rules! into_status {
     };
 }
 
-/// Pending acknowledgement of a write sent by [`RawSftpSession::write_nowait`].
-/// Resolves in the same way as [`RawSftpSession::write`].
-/// If dropped before completion the server's reply is discarded
-pub struct PendingWrite(Request);
+/// The reply of a request answering the packet `$packet`, or a STATUS as an error.
+macro_rules! with_status {
+    ($packet:ident) => {
+        Arc::new(|result: Packet| into_with_status!(result, $packet))
+    };
+}
 
-impl Future for PendingWrite {
-    type Output = SftpResult<Status>;
+/// The reply of a request answering an OK STATUS, any other STATUS as an error.
+fn status_reply() -> Reply<Status> {
+    Arc::new(|result: Packet| into_status!(result))
+}
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = ready!(Pin::new(&mut self.0).poll(cx))?;
-        Poll::Ready(into_status!(result))
+/// A READ admitted synchronously, whose reply is checked as [`RawSftpSession::read`]
+/// checks it: DATA of at most the requested length, or the server's STATUS as an error.
+/// Dropping it cancels only reply observation; it never retries the request.
+pub type ReadRequest = Request<Data>;
+
+/// The DATA a READ of `len` bytes answers, or its STATUS as an error.
+fn data_reply(result: Packet, len: u32) -> SftpResult<Data> {
+    if let Packet::Data(data) = &result {
+        if data.data.len() > len as usize {
+            return Err(Error::UnexpectedPacket);
+        }
+    }
+    into_with_status!(result, Data)
+}
+
+/// The extension reply an `EXTENDED` request answers, decoded, or a failed STATUS
+/// as an error.
+fn extension_reply<T: serde::de::DeserializeOwned>(result: Packet) -> SftpResult<T> {
+    match result {
+        Packet::ExtendedReply(reply) => decode_extension(reply.data),
+        Packet::Status(status) if status.status_code != StatusCode::Ok => {
+            Err(Error::Status(status))
+        }
+        _ => Err(Error::UnexpectedPacket),
+    }
+}
+
+/// Synchronous submission of one request, in room an [`Admission`] reserved or
+/// in whatever room the pending output queue has. Each method sends what the
+/// [`RawSftpSession`] method of the same name sends, and checks it the same
+/// way, before it returns; its [`Request`] answers what that method returns.
+/// Without an admission a full queue refuses the request
+/// (`Error::Limited`); with one it is never refused for room. A refused
+/// request sends nothing and leaves no pending reply; its admission's room is
+/// returned.
+#[must_use = "submit one request"]
+pub struct Submit<'a> {
+    session: &'a RawSftpSession,
+    admission: Option<Admission>,
+}
+
+impl Submit<'_> {
+    fn send<T>(self, id: Option<u32>, packet: Packet, reply: Reply<T>) -> SftpResult<Request<T>> {
+        self.session.send_bytes(id, packet.encode_with_limit(self.session.packet_limit())?, self.admission, reply, None)
+    }
+
+    fn extension<T>(self, request: &str, data: Vec<u8>, reply: Reply<T>) -> SftpResult<Request<T>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Extended {
+                id,
+                request: request.to_owned(),
+                data,
+            }
+            .into(),
+            reply,
+        )
+    }
+
+    pub fn init(self) -> SftpResult<Request<Version>> {
+        self.send(
+            None,
+            Init::default().into(),
+            Arc::new(|result| match result {
+                Packet::Version(version) => Ok(version),
+                _ => Err(Error::UnexpectedPacket),
+            }),
+        )
+    }
+
+    pub fn open<T: Into<SftpString>>(
+        self,
+        filename: T,
+        flags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> SftpResult<Request<Handle>> {
+        let session = self.session;
+        let slot = session.handle_slot()?;
+        let id = session.use_next_id()?;
+        self.send(
+            Some(id),
+            Open {
+                id,
+                filename: filename.into(),
+                pflags: flags,
+                attrs,
+            }
+            .into(),
+            session.handle_reply(slot),
+        )
+    }
+
+    pub fn opendir<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Handle>> {
+        let session = self.session;
+        let slot = session.handle_slot()?;
+        let id = session.use_next_id()?;
+        self.send(
+            Some(id),
+            OpenDir {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            session.handle_reply(slot),
+        )
+    }
+
+    /// As [`RawSftpSession::close_submit`], answering what
+    /// [`RawSftpSession::close`] returns.
+    pub fn close(self, handle: Vec<u8>) -> SftpResult<Request<Status>> {
+        self.close_with(handle, status_reply())
+    }
+
+    fn close_with<T>(self, handle: Vec<u8>, reply: Reply<T>) -> SftpResult<Request<T>> {
+        // Admission is synchronous. Keep the handle until it succeeds and
+        // serialize repeated closes so neither can release a sibling's slot.
+        let session = self.session;
+        let mut handles = session.handles.lock().unwrap();
+        let slot = handles.get(&handle).cloned().ok_or_else(||
+            Error::UnexpectedBehavior("SFTP handle is not open".into()))?;
+        let id = session.use_next_id()?;
+        let packet = Packet::from(Close { id, handle: handle.clone().into() });
+        let request = session.send_bytes(
+            Some(id),
+            packet.encode_with_limit(session.packet_limit())?,
+            self.admission,
+            reply,
+            Some(slot),
+        )?;
+        handles.remove(&handle);
+        Ok(request)
+    }
+
+    /// As [`RawSftpSession::read_submit`]: only for a handle this session holds open.
+    pub fn read(self, handle: &[u8], offset: u64, len: u32) -> SftpResult<ReadRequest> {
+        let handles = self.session.handles.lock().unwrap();
+        if !handles.contains_key(handle) {
+            return Err(Error::UnexpectedBehavior("SFTP handle is not open".into()));
+        }
+        self.read_any(
+            handle,
+            offset,
+            len,
+            Arc::new(move |result| data_reply(result, len)),
+        )
+    }
+
+    fn read_any<T>(
+        self,
+        handle: &[u8],
+        offset: u64,
+        len: u32,
+        reply: Reply<T>,
+    ) -> SftpResult<Request<T>> {
+        let session = self.session;
+        if session
+            .limits
+            .read_len
+            .is_some_and(|limit| len as u64 > limit)
+        {
+            return Err(Error::Limited("read limit reached".to_owned()));
+        }
+
+        let id = session.use_next_id()?;
+        self.send(
+            Some(id),
+            Read {
+                id,
+                handle: handle.into(),
+                offset,
+                len,
+            }
+            .into(),
+            reply,
+        )
+    }
+
+    pub fn write<H: Into<Vec<u8>>>(
+        self,
+        handle: H,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> SftpResult<Request<Status>> {
+        let session = self.session;
+        if session
+            .limits
+            .write_len
+            .is_some_and(|w| data.len() as u64 > w)
+        {
+            return Err(Error::Limited("write limit reached".to_owned()));
+        }
+
+        let id = session.use_next_id()?;
+        self.send(
+            Some(id),
+            Write {
+                id,
+                handle: Into::<Vec<u8>>::into(handle).into(),
+                offset,
+                data,
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn lstat<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Attrs>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Lstat {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            with_status!(Attrs),
+        )
+    }
+
+    pub fn fstat<H: Into<Vec<u8>>>(self, handle: H) -> SftpResult<Request<Attrs>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Fstat {
+                id,
+                handle: {
+                    let bytes: Vec<u8> = handle.into();
+                    bytes.into()
+                },
+            }
+            .into(),
+            with_status!(Attrs),
+        )
+    }
+
+    pub fn setstat<P: Into<SftpString>>(
+        self,
+        path: P,
+        attrs: FileAttributes,
+    ) -> SftpResult<Request<Status>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            SetStat {
+                id,
+                path: path.into(),
+                attrs,
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn fsetstat<H: Into<Vec<u8>>>(
+        self,
+        handle: H,
+        attrs: FileAttributes,
+    ) -> SftpResult<Request<Status>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            FSetStat {
+                id,
+                handle: {
+                    let bytes: Vec<u8> = handle.into();
+                    bytes.into()
+                },
+                attrs,
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn readdir<H: Into<Vec<u8>>>(self, handle: H) -> SftpResult<Request<Name>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            ReadDir {
+                id,
+                handle: {
+                    let bytes: Vec<u8> = handle.into();
+                    bytes.into()
+                },
+            }
+            .into(),
+            with_status!(Name),
+        )
+    }
+
+    pub fn remove<T: Into<SftpString>>(self, filename: T) -> SftpResult<Request<Status>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Remove {
+                id,
+                filename: filename.into(),
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn mkdir<P: Into<SftpString>>(
+        self,
+        path: P,
+        attrs: FileAttributes,
+    ) -> SftpResult<Request<Status>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            MkDir {
+                id,
+                path: path.into(),
+                attrs,
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn rmdir<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Status>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            RmDir {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn realpath<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Name>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            RealPath {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            with_status!(Name),
+        )
+    }
+
+    pub fn stat<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Attrs>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Stat {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            with_status!(Attrs),
+        )
+    }
+
+    pub fn rename<O, N>(self, oldpath: O, newpath: N) -> SftpResult<Request<Status>>
+    where
+        O: Into<SftpString>,
+        N: Into<SftpString>,
+    {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Rename {
+                id,
+                oldpath: oldpath.into(),
+                newpath: newpath.into(),
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    pub fn readlink<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Name>> {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            ReadLink {
+                id,
+                path: path.into(),
+            }
+            .into(),
+            with_status!(Name),
+        )
+    }
+
+    pub fn symlink<P, T>(self, path: P, target: T) -> SftpResult<Request<Status>>
+    where
+        P: Into<SftpString>,
+        T: Into<SftpString>,
+    {
+        let id = self.session.use_next_id()?;
+        self.send(
+            Some(id),
+            Symlink {
+                id,
+                linkpath: path.into(),
+                targetpath: target.into(),
+            }
+            .into(),
+            status_reply(),
+        )
+    }
+
+    /// OpenSSH's deployed SFTP v3 dialect reverses the two wire fields.
+    pub fn symlink_openssh(
+        self,
+        linkpath: SftpString,
+        targetpath: SftpString,
+    ) -> SftpResult<Request<Status>> {
+        self.symlink(targetpath, linkpath)
+    }
+
+    /// Equivalent to `SSH_FXP_EXTENDED`. The extension can return any packet.
+    pub fn extended<R: Into<String>>(
+        self,
+        request: R,
+        data: Vec<u8>,
+    ) -> SftpResult<Request<Packet>> {
+        self.extension(&request.into(), data, Arc::new(Ok))
+    }
+
+    pub fn limits(self) -> SftpResult<Request<LimitsExtension>> {
+        self.extension(extensions::LIMITS, vec![], Arc::new(extension_reply))
+    }
+
+    pub fn hardlink<O, N>(self, oldpath: O, newpath: N) -> SftpResult<Request<Status>>
+    where
+        O: Into<SftpString>,
+        N: Into<SftpString>,
+    {
+        let data = crate::ser::extension_bytes(extensions::HARDLINK, &(HardlinkExtension {
+            oldpath: oldpath.into(),
+            newpath: newpath.into(),
+        }
+        ), self.session.packet_limit())?;
+        self.extension(extensions::HARDLINK, data, status_reply())
+    }
+
+    pub fn fsync<H: Into<Vec<u8>>>(self, handle: H) -> SftpResult<Request<Status>> {
+        let data = crate::ser::extension_bytes(extensions::FSYNC, &(FsyncExtension {
+            handle: handle.into(),
+        }
+        ), self.session.packet_limit())?;
+        self.extension(extensions::FSYNC, data, status_reply())
+    }
+
+    pub fn statvfs<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Statvfs>> {
+        let data = crate::ser::extension_bytes(extensions::STATVFS, &(StatvfsExtension { path: path.into() }), self.session.packet_limit())?;
+        self.extension(extensions::STATVFS, data, Arc::new(extension_reply))
+    }
+
+    pub fn posix_rename(self, oldpath: SftpString, newpath: SftpString) -> SftpResult<Request<Status>> {
+        let data = crate::ser::extension_bytes(extensions::POSIX_RENAME, &(extensions::PosixRenameExtension { oldpath, newpath }), self.session.packet_limit())?;
+        self.extension(extensions::POSIX_RENAME, data, status_reply())
+    }
+
+    pub fn fstatvfs(self, handle: Vec<u8>) -> SftpResult<Request<Statvfs>> {
+        let data = crate::ser::extension_bytes(extensions::FSTATVFS, &(extensions::FstatvfsExtension { handle }), self.session.packet_limit())?;
+        self.extension(extensions::FSTATVFS,
+            data,
+            Arc::new(|result| match result {
+                Packet::ExtendedReply(reply) => decode_extension(reply.data),
+                Packet::Status(status) => Err(Error::Status(status)),
+                _ => Err(Error::UnexpectedPacket),
+            }),
+        )
+    }
+
+    pub fn copy_data(self, request: extensions::CopyDataExtension) -> SftpResult<Request<Status>> {
+        let data = crate::ser::extension_bytes(extensions::COPY_DATA, &(request), self.session.packet_limit())?;
+        self.extension(extensions::COPY_DATA, data, status_reply())
+    }
+
+    /// Expands `~`/`~user` and canonicalizes the path.
+    pub fn expand_path<P: Into<SftpString>>(self, path: P) -> SftpResult<Request<Name>> {
+        let data = crate::ser::extension_bytes(extensions::EXPAND_PATH, &(ExpandPathExtension { path: path.into() }), self.session.packet_limit())?;
+        self.extension(extensions::EXPAND_PATH, data, with_status!(Name))
     }
 }
 
@@ -254,31 +881,32 @@ impl RawSftpSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let req_map = Arc::new(HashMap::new());
-        let closed = Arc::new(AtomicBool::new(false));
         let inner = SessionInner {
             version: None,
             requests: req_map.clone(),
-            closed: closed.clone(),
         };
-        let timeout = AtomicU32::new(u32::try_from(cfg.request_timeout_secs).unwrap_or(u32::MAX));
 
         Self {
-            tx: run_outgoing(stream, inner, cfg),
-            written: Arc::default(),
+            tx: run_with_config(stream, inner, &cfg),
             requests: req_map,
-            closed,
-            next_req_id: AtomicU32::new(1),
-            handles: AtomicU32::new(0),
-            timeout,
+            next_req_id: AtomicU64::new(1),
+            handles: Default::default(),
+            handle_count: Arc::default(),
+            replies: Arc::new(Semaphore::new(REPLY_CAPACITY)),
+            timeout: AtomicU64::new(cfg.request_timeout_secs),
             limits: Limits::default(),
+            maximum_packet: cfg.max_packet_len,
         }
     }
 
     /// Set the maximum response time in seconds.
     /// Default: 10 seconds
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub fn set_timeout(&self, secs: u64) {
-        self.timeout
-            .store(u32::try_from(secs).unwrap_or(u32::MAX), Ordering::Relaxed);
+        self.timeout.store(secs, Ordering::Relaxed);
     }
 
     /// Setting limits. For the `limits@openssh.com` extension
@@ -286,87 +914,157 @@ impl RawSftpSession {
         self.limits = limits;
     }
 
-    fn send(&self, id: Option<u32>, packet: Packet) -> SftpResult<Request> {
-        self.send_bytes(id, Bytes::try_from(packet)?)
+    /// Wait for one ordinary reply and then one writer place. Neither wait
+    /// borrows the session or registers a pending request.
+    pub fn admission(&self) -> impl Future<Output = SftpResult<Admission>> + Send + Sync + 'static {
+        let replies = self.replies.clone();
+        let closing = self.tx.closing.clone();
+        let writer = self.tx.admission();
+        let terminal = self.tx.terminal.clone();
+        async move {
+            let reply = tokio::select! {
+                biased;
+                _ = closing.cancelled() => {
+                    let end = terminal.lock().unwrap().clone().unwrap_or(Error::Closed);
+                    return Err(Error::NotSent(Arc::new(end)));
+                }
+                permit = replies.acquire_owned() => permit.expect("only session end stops the waiter"),
+            };
+            let mut admission = writer.await?;
+            admission.1 = Some(reply);
+            Ok(admission)
+        }
     }
 
-    fn send_bytes(&self, id: Option<u32>, bytes: Bytes) -> SftpResult<Request> {
-        if self.tx.is_closed() {
-            return Err(Error::UnexpectedBehavior("session closed".into()));
-        }
+    /// CLOSE already owns a reply place through its handle. It waits only
+    /// for the actual writer queue.
+    pub fn close_admission(&self) -> impl Future<Output = SftpResult<Admission>> + Send + Sync + 'static {
+        self.tx.admission()
+    }
 
-        if let Some(max_len) = self.limits.packet_len {
-            if bytes.len() as u64 > max_len {
-                return Err(Error::Limited("packet exceeds server limit".to_owned()));
-            }
+    /// Submit one request synchronously, in the room `admission` reserved
+    /// (or, without one, in whatever room the queue has). See [`Submit`].
+    pub fn submit(&self, admission: Option<Admission>) -> Submit<'_> {
+        Submit {
+            session: self,
+            admission,
         }
+    }
+
+    fn handle_slot(&self) -> SftpResult<Arc<HandleSlot>> {
+        let maximum = self.limits.open_handles.unwrap_or(HANDLE_CAPACITY).min(HANDLE_CAPACITY);
+        self.handle_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held|
+            ((held as u64) < maximum).then(|| held + 1)
+        ).map_err(|_| Error::HandleCapacity(maximum))?;
+        Ok(Arc::new(HandleSlot(self.handle_count.clone())))
+    }
+
+    fn packet_limit(&self) -> crate::ser::FrameLimit {
+        crate::ser::FrameLimit { declared: self.maximum_packet, peer: self.limits.packet_len }
+    }
+
+    /// An OPEN's reply: a HANDLE, which the session then holds open, or a STATUS
+    /// as an error.
+    fn handle_reply(&self, slot: Arc<HandleSlot>) -> Reply<Handle> {
+        let handles = self.handles.clone();
+        let slot = Mutex::new(Some(slot));
+        Arc::new(move |result| {
+            let slot = slot.lock().unwrap().take().expect("the original OPEN is answered once");
+            if let Packet::Handle(handle) = &result {
+                if handle.handle.as_bytes().len() > 256 {
+                    return Err(Error::UnexpectedPacket);
+                }
+                let mut handles = handles.lock().unwrap();
+                if handles.contains_key(handle.handle.as_bytes()) {
+                    return Err(Error::UnexpectedPacket);
+                }
+                handles.insert(handle.handle.as_bytes().to_vec(), slot);
+            }
+            into_with_status!(result, Handle)
+        })
+    }
+
+    fn send_bytes<T>(
+        &self,
+        id: Option<u32>,
+        bytes: Bytes,
+        mut admission: Option<Admission>,
+        reply: Reply<T>,
+        closing_handle: Option<Arc<HandleSlot>>,
+    ) -> SftpResult<Request<T>> {
+        let waited = admission.as_mut().and_then(Admission::take_reply);
+        let is_close = closing_handle.is_some();
+        let reply_room = if is_close {
+            None
+        } else {
+            Some(match waited {
+                Some(permit) if Arc::ptr_eq(permit.semaphore(), &self.replies) => permit,
+                Some(_) => return Err(Error::UnexpectedBehavior("SFTP admission belongs to another session".into())),
+                None => self.replies.clone().try_acquire_owned().map_err(|_| Error::ReplyCapacity)?,
+            })
+        };
 
         let (tx, rx) = oneshot::channel();
-        let (deadline_tx, mut deadline_rx) = oneshot::channel();
-        let timeout = Duration::from_secs(self.timeout.load(Ordering::Relaxed).into());
-        let written = self.written.clone();
-        let request = Request {
+        let timeout = Duration::from_secs(self.timeout.load(Ordering::Relaxed));
+        let timeout = runtime::timeout(timeout, std::future::pending());
+        let mut request = Request {
             id,
             requests: self.requests.clone(),
             response: rx,
-            // Until the packet is written, the timer restarts while the queue is moving
-            timeout: Box::pin(async move {
-                loop {
-                    let seen = written.load(Ordering::Relaxed);
-                    match runtime::timeout(timeout, &mut deadline_rx).await {
-                        Ok(Ok(deadline)) => return deadline.await,
-                        // A stopped write half closes the session, that wakes the request
-                        Ok(Err(_)) => break,
-                        Err(_) if written.load(Ordering::Relaxed) != seen => (),
-                        Err(error) => return Err(error),
-                    }
-                }
-                runtime::timeout(timeout, std::future::pending()).await
-            }),
-            completed: false,
+            timeout: Box::pin(timeout),
+            completed: true,
+            closing_handle: false,
+            terminal: self.tx.terminal.clone(),
+            reply,
+            disposition: Default::default(),
         };
-        self.requests.insert(id, tx);
-
-        // The write half may outlive the read half. Checked after the insert,
-        // so a stop that comes later wakes the request instead.
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(Error::UnexpectedBehavior("session closed".into()));
+        match self.requests.entry(id) {
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(Pending {
+                    sender: Some(tx),
+                    reply: reply_room,
+                    handle: closing_handle,
+                    disposition: request.disposition.clone(),
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(Error::UnexpectedBehavior(
+                    "SFTP request identifier already in use".into(),
+                ));
+            }
         }
-
-        self.tx.send(Queued {
-            bytes,
-            timeout,
-            written: self.written.clone(),
-            deadline: Some(deadline_tx),
-        })?;
+        request.completed = false;
+        self.tx.send_in(admission, bytes)?;
+        request.closing_handle = is_close;
 
         Ok(request)
     }
 
-    async fn request(&self, id: Option<u32>, packet: Packet) -> SftpResult<Packet> {
-        self.send(id, packet)?.await
-    }
-
-    fn use_next_id(&self) -> u32 {
-        self.next_req_id.fetch_add(1, Ordering::Relaxed)
+    fn use_next_id(&self) -> SftpResult<u32> {
+        self.next_req_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id <= u32::MAX as u64).then_some(id + 1)
+            })
+            .map(|id| id as u32)
+            .map_err(|_| {
+                Error::Limited(
+                    "SFTP request identifier space exhausted; open a new subsystem".into(),
+                )
+            })
     }
 
     /// Closes the inner channel stream. Called by [`Drop`]
     pub fn close_session(&self) -> SftpResult<()> {
-        if self.tx.is_closed() {
-            return Ok(());
-        }
-
-        Ok(self.tx.send(Queued::default())?)
+        self.tx.close();
+        Ok(())
+    }
+    /// Cancel both transport halves and wait until they have released the stream.
+    pub async fn shutdown(&self) {
+        self.tx.shutdown().await;
     }
 
     pub async fn init(&self) -> SftpResult<Version> {
-        let result = self.request(None, Init::default().into()).await?;
-        if let Packet::Version(version) = result {
-            Ok(version)
-        } else {
-            Err(Error::UnexpectedPacket)
-        }
+        self.submit(None).init()?.await
     }
 
     pub async fn open<T: Into<SftpString>>(
@@ -375,135 +1073,62 @@ impl RawSftpSession {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> SftpResult<Handle> {
-        if self
-            .limits
-            .open_handles
-            .is_some_and(|h| u64::from(self.handles.load(Ordering::SeqCst)) >= h)
-        {
-            return Err(Error::Limited("handle limit reached".to_owned()));
-        }
-
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Open {
-                    id,
-                    filename: filename.into(),
-                    pflags: flags,
-                    attrs,
-                }
-                .into(),
-            )
-            .await?;
-
-        if let Packet::Handle(_) = result {
-            self.handles.fetch_add(1, Ordering::SeqCst);
-        }
-
-        into_with_status!(result, Handle)
+        self.submit(None).open(filename, flags, attrs)?.await
     }
 
-    pub async fn close<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Status> {
-        let result = self.close_nowait(handle.into())?.await?;
-        into_status!(result)
+    pub async fn close<H: Into<Vec<u8>>>(&self, handle: H) -> SftpResult<Status> {
+        self.submit(None).close(handle.into())?.await
     }
 
-    /// Sends a close packet without awaiting the server's acknowledgement.
-    pub(crate) fn close_nowait(&self, handle: SftpHandle) -> SftpResult<Request> {
-        let id = self.use_next_id();
-        let request = self.send(Some(id), Close { id, handle }.into())?;
-
-        let mut handles = self.handles.load(Ordering::SeqCst);
-        loop {
-            let Some(new) = handles.checked_sub(1) else {
-                warn!("attempt to close more handles than exist");
-                break;
-            };
-
-            match self.handles.compare_exchange_weak(
-                handles,
-                new,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(current) => handles = current,
-            }
-        }
-
-        Ok(request)
+    /// Submit CLOSE synchronously, returning ownership of the pending reply.
+    ///
+    /// On success the handle is retired before this method returns, even if the
+    /// reply future is later cancelled or the peer rejects CLOSE. On synchronous
+    /// refusal the handle stays open. The future returns the original packet;
+    /// callers must inspect its STATUS code, as `close` does.
+    pub fn close_submit(&self, handle: Vec<u8>) -> SftpResult<Request> {
+        self.submit(None).close_with(handle, Arc::new(Ok))
     }
 
-    pub async fn read<H: Into<SftpHandle>>(
+    pub async fn read<H: Into<Vec<u8>>>(
         &self,
         handle: H,
         offset: u64,
         len: u32,
     ) -> SftpResult<Data> {
-        if self.limits.read_len.is_some_and(|r| len as u64 > r) {
-            return Err(Error::Limited("read limit reached".to_owned()));
-        }
-
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Read {
-                    id,
-                    handle: handle.into(),
-                    offset,
-                    len,
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Data)
+        self.submit(None)
+            .read_any(
+                &handle.into(),
+                offset,
+                len,
+                Arc::new(move |result| data_reply(result, len)),
+            )?
+            .await
     }
 
-    pub async fn write<H: Into<SftpHandle>>(
+    /// Submit READ synchronously for a handle this session holds open, returning
+    /// ownership of the pending reply.
+    ///
+    /// Admission shares [`Self::close_submit`]'s handle lock: once CLOSE of a
+    /// handle was admitted, no READ of it is sent. A handle not open, or a refused
+    /// admission, sends nothing and leaves no pending request.
+    pub fn read_submit(&self, handle: &[u8], offset: u64, len: u32) -> SftpResult<ReadRequest> {
+        self.submit(None).read(handle, offset, len)
+    }
+
+    pub async fn write<H: Into<Vec<u8>>>(
         &self,
         handle: H,
         offset: u64,
         data: Vec<u8>,
     ) -> SftpResult<Status> {
-        if self.limits.write_len.is_some_and(|w| data.len() as u64 > w) {
-            return Err(Error::Limited("write limit reached".to_owned()));
-        }
-
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Write {
-                    id,
-                    handle: handle.into(),
-                    offset,
-                    data,
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
-    }
-
-    /// Sends a borrowed write without awaiting the server's acknowledgement.
-    /// Allows writes to be pipelined without copying the data into an owned buffer
-    pub fn write_nowait<H: AsRef<[u8]>>(
-        &self,
-        handle: H,
-        offset: u64,
-        data: &[u8],
-    ) -> SftpResult<PendingWrite> {
-        self.write_nowait_from_slice(handle.as_ref(), offset, data)
-            .map(PendingWrite)
+        self.submit(None).write(handle, offset, data)?.await
     }
 
     /// Sends a borrowed write without awaiting the server's acknowledgement.
     pub(crate) fn write_nowait_from_slice(
         &self,
+        admission: Admission,
         handle: &[u8],
         offset: u64,
         data: &[u8],
@@ -516,71 +1141,27 @@ impl RawSftpSession {
             return Err(Error::Limited("write limit reached".to_owned()));
         }
 
-        let id = self.use_next_id();
+        let id = self.use_next_id()?;
         self.send_bytes(
             Some(id),
-            Bytes::try_from(WriteRef {
-                id,
-                handle,
-                offset,
-                data,
-            })?,
+            WriteRef { id, handle, offset, data }.encode_with_limit(self.packet_limit())?,
+            Some(admission),
+            Arc::new(Ok),
+            None,
         )
     }
 
-    pub(crate) fn read_nowait(
-        &self,
-        handle: &SftpHandle,
-        offset: u64,
-        len: u32,
-    ) -> SftpResult<Request> {
-        if self.limits.read_len.is_some_and(|limit| len as u64 > limit) {
-            return Err(Error::Limited("read limit reached".to_owned()));
-        }
-
-        let id = self.use_next_id();
-        self.send(
-            Some(id),
-            Read {
-                id,
-                handle: handle.clone(),
-                offset,
-                len,
-            }
-            .into(),
-        )
+    pub(crate) fn read_nowait(&self, handle: &[u8], offset: u64, len: u32) -> SftpResult<Request> {
+        self.submit(None)
+            .read_any(handle, offset, len, Arc::new(Ok))
     }
 
     pub async fn lstat<P: Into<SftpString>>(&self, path: P) -> SftpResult<Attrs> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Lstat {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Attrs)
+        self.submit(None).lstat(path)?.await
     }
 
-    pub async fn fstat<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Attrs> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Fstat {
-                    id,
-                    handle: handle.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Attrs)
+    pub async fn fstat<H: Into<Vec<u8>>>(&self, handle: H) -> SftpResult<Attrs> {
+        self.submit(None).fstat(handle)?.await
     }
 
     pub async fn setstat<P: Into<SftpString>>(
@@ -588,101 +1169,27 @@ impl RawSftpSession {
         path: P,
         attrs: FileAttributes,
     ) -> SftpResult<Status> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                SetStat {
-                    id,
-                    path: path.into(),
-                    attrs,
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).setstat(path, attrs)?.await
     }
 
-    pub async fn fsetstat<H: Into<SftpHandle>>(
+    pub async fn fsetstat<H: Into<Vec<u8>>>(
         &self,
         handle: H,
         attrs: FileAttributes,
     ) -> SftpResult<Status> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                FSetStat {
-                    id,
-                    handle: handle.into(),
-                    attrs,
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).fsetstat(handle, attrs)?.await
     }
 
     pub async fn opendir<P: Into<SftpString>>(&self, path: P) -> SftpResult<Handle> {
-        if self
-            .limits
-            .open_handles
-            .is_some_and(|h| u64::from(self.handles.load(Ordering::SeqCst)) >= h)
-        {
-            return Err(Error::Limited("Handle limit reached".to_owned()));
-        }
-
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                OpenDir {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        if let Packet::Handle(_) = result {
-            self.handles.fetch_add(1, Ordering::SeqCst);
-        }
-
-        into_with_status!(result, Handle)
+        self.submit(None).opendir(path)?.await
     }
 
-    pub async fn readdir<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Name> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                ReadDir {
-                    id,
-                    handle: handle.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Name)
+    pub async fn readdir<H: Into<Vec<u8>>>(&self, handle: H) -> SftpResult<Name> {
+        self.submit(None).readdir(handle)?.await
     }
 
     pub async fn remove<T: Into<SftpString>>(&self, filename: T) -> SftpResult<Status> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Remove {
-                    id,
-                    filename: filename.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).remove(filename)?.await
     }
 
     pub async fn mkdir<P: Into<SftpString>>(
@@ -690,68 +1197,19 @@ impl RawSftpSession {
         path: P,
         attrs: FileAttributes,
     ) -> SftpResult<Status> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                MkDir {
-                    id,
-                    path: path.into(),
-                    attrs,
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).mkdir(path, attrs)?.await
     }
 
     pub async fn rmdir<P: Into<SftpString>>(&self, path: P) -> SftpResult<Status> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                RmDir {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).rmdir(path)?.await
     }
 
     pub async fn realpath<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                RealPath {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Name)
+        self.submit(None).realpath(path)?.await
     }
 
     pub async fn stat<P: Into<SftpString>>(&self, path: P) -> SftpResult<Attrs> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Stat {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Attrs)
+        self.submit(None).stat(path)?.await
     }
 
     pub async fn rename<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
@@ -759,36 +1217,11 @@ impl RawSftpSession {
         O: Into<SftpString>,
         N: Into<SftpString>,
     {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Rename {
-                    id,
-                    oldpath: oldpath.into(),
-                    newpath: newpath.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).rename(oldpath, newpath)?.await
     }
 
     pub async fn readlink<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                ReadLink {
-                    id,
-                    path: path.into(),
-                }
-                .into(),
-            )
-            .await?;
-
-        into_with_status!(result, Name)
+        self.submit(None).readlink(path)?.await
     }
 
     pub async fn symlink<P, T>(&self, path: P, target: T) -> SftpResult<Status>
@@ -796,48 +1229,26 @@ impl RawSftpSession {
         P: Into<SftpString>,
         T: Into<SftpString>,
     {
-        let id = self.use_next_id();
-        let result = self
-            .request(
-                Some(id),
-                Symlink {
-                    id,
-                    linkpath: path.into(),
-                    targetpath: target.into(),
-                }
-                .into(),
-            )
-            .await?;
+        self.submit(None).symlink(path, target)?.await
+    }
 
-        into_status!(result)
+    /// OpenSSH's deployed SFTP v3 dialect reverses the two wire fields.
+    pub async fn symlink_openssh(
+        &self,
+        linkpath: SftpString,
+        targetpath: SftpString,
+    ) -> SftpResult<Status> {
+        self.symlink(targetpath, linkpath).await
     }
 
     /// Equivalent to `SSH_FXP_EXTENDED`. Allows protocol expansion.
     /// The extension can return any packet, so it's not specific
     pub async fn extended<R: Into<String>>(&self, request: R, data: Vec<u8>) -> SftpResult<Packet> {
-        let id = self.use_next_id();
-        self.request(
-            Some(id),
-            Extended {
-                id,
-                request: request.into(),
-                data,
-            }
-            .into(),
-        )
-        .await
+        self.submit(None).extended(request, data)?.await
     }
 
     pub async fn limits(&self) -> SftpResult<LimitsExtension> {
-        match self.extended(extensions::LIMITS, vec![]).await? {
-            Packet::ExtendedReply(reply) => {
-                Ok(de::from_bytes::<LimitsExtension>(&mut reply.data.into())?)
-            }
-            Packet::Status(status) if status.status_code != StatusCode::Ok => {
-                Err(Error::Status(status))
-            }
-            _ => Err(Error::UnexpectedPacket),
-        }
+        self.submit(None).limits()?.await
     }
 
     pub async fn hardlink<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
@@ -845,85 +1256,34 @@ impl RawSftpSession {
         O: Into<SftpString>,
         N: Into<SftpString>,
     {
-        let result = self
-            .extended(
-                extensions::HARDLINK,
-                HardlinkExtension {
-                    oldpath: oldpath.into(),
-                    newpath: newpath.into(),
-                }
-                .try_into()?,
-            )
-            .await?;
-
-        into_status!(result)
+        self.submit(None).hardlink(oldpath, newpath)?.await
     }
 
-    /// Renames with POSIX semantics, atomically replacing `newpath` if it exists.
-    pub async fn posix_rename<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
-    where
-        O: Into<SftpString>,
-        N: Into<SftpString>,
-    {
-        let result = self
-            .extended(
-                extensions::POSIX_RENAME,
-                PosixRenameExtension {
-                    oldpath: oldpath.into(),
-                    newpath: newpath.into(),
-                }
-                .try_into()?,
-            )
-            .await?;
-
-        into_status!(result)
-    }
-
-    pub async fn fsync<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Status> {
-        let result = self
-            .extended(
-                extensions::FSYNC,
-                FsyncExtension {
-                    handle: handle.into(),
-                }
-                .try_into()?,
-            )
-            .await?;
-
-        into_status!(result)
+    pub async fn fsync<H: Into<Vec<u8>>>(&self, handle: H) -> SftpResult<Status> {
+        self.submit(None).fsync(handle)?.await
     }
 
     pub async fn statvfs<P>(&self, path: P) -> SftpResult<Statvfs>
     where
         P: Into<SftpString>,
     {
-        let result = self
-            .extended(
-                extensions::STATVFS,
-                StatvfsExtension { path: path.into() }.try_into()?,
-            )
-            .await?;
+        self.submit(None).statvfs(path)?.await
+    }
 
-        match result {
-            Packet::ExtendedReply(reply) => Ok(de::from_bytes::<Statvfs>(&mut reply.data.into())?),
-            Packet::Status(status) if status.status_code != StatusCode::Ok => {
-                Err(Error::Status(status))
-            }
-            _ => Err(Error::UnexpectedPacket),
-        }
+    pub async fn posix_rename(&self, oldpath: SftpString, newpath: SftpString) -> SftpResult<Status> {
+        self.submit(None).posix_rename(oldpath, newpath)?.await
+    }
+    pub async fn fstatvfs(&self, handle: Vec<u8>) -> SftpResult<Statvfs> {
+        self.submit(None).fstatvfs(handle)?.await
+    }
+    pub async fn copy_data(&self, request: extensions::CopyDataExtension) -> SftpResult<Status> {
+        self.submit(None).copy_data(request)?.await
     }
 
     /// Expands `~`/`~user` and canonicalizes the path.
     /// Replies in the same format as [`RawSftpSession::realpath`]
     pub async fn expand_path<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
-        let result = self
-            .extended(
-                extensions::EXPAND_PATH,
-                ExpandPathExtension { path: path.into() }.try_into()?,
-            )
-            .await?;
-
-        into_with_status!(result, Name)
+        self.submit(None).expand_path(path)?.await
     }
 }
 
@@ -933,92 +1293,320 @@ impl Drop for RawSftpSession {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn decode_extension<T: serde::de::DeserializeOwned>(data: Vec<u8>) -> SftpResult<T> {
+    let mut bytes = Bytes::from(data);
+    let result = de::from_bytes(&mut bytes)
+        .map_err(|error| Error::CorrelatedProtocol(Arc::new(error)))?;
+    if !bytes.is_empty() {
+        return Err(Error::UnexpectedPacket);
+    }
+    Ok(result)
+}
 
+#[cfg(test)]
+mod close_admission_tests {
     use super::*;
-    use crate::utils::read_packet;
 
     #[tokio::test]
-    async fn request_after_read_half_stops_fails() {
-        let (client, mut server) = tokio::io::duplex(64);
+    async fn admitted_close_releases_only_its_handle_even_if_cancelled() {
+        let (client, _peer) = tokio::io::duplex(1);
         let session = RawSftpSession::new(client);
-        session.set_timeout(1);
+        session
+            .handles
+            .lock()
+            .unwrap()
+            .extend([vec![0, 255], vec![1]].map(|handle| (handle, session.handle_slot().unwrap())));
+        let request = session.close_submit(vec![0, 255]).unwrap();
+        assert_eq!(session.handles.lock().unwrap().len(), 1);
+        drop(request);
+        assert!(session.close_submit(vec![0, 255]).is_err());
+        assert!(session.handles.lock().unwrap().contains_key(&vec![1]));
+        session.shutdown().await;
+    }
 
-        // The rest is never read, so the write half stays busy with this packet.
-        let pending = session.write_nowait("handle", 0, &[0; 1024]).unwrap();
-        server.read_exact(&mut [0; 64]).await.unwrap();
-
-        // The read half sees EOF and stops, waking the pending request.
-        server.shutdown().await.unwrap();
-        assert!(pending.await.is_err());
-
+    #[tokio::test]
+    async fn refused_close_keeps_handle_and_request_registration_is_removed() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        session.handles.lock().unwrap().insert(vec![0, 255], session.handle_slot().unwrap());
+        // No await: the writer cannot drain this bounded output queue.
+        for _ in 0..32 {
+            session.tx.send(Bytes::from_static(b"queued")).unwrap();
+        }
         assert!(matches!(
-            session.stat("file").await,
+            session.close_submit(vec![0, 255]),
+            Err(Error::Limited(_))
+        ));
+        assert_eq!(session.handles.lock().unwrap().len(), 1);
+        assert!(session.requests.is_empty());
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_is_admitted_only_for_a_handle_held_open() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        assert!(matches!(
+            session.read_submit(&[7], 0, 4),
             Err(Error::UnexpectedBehavior(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn write_nowait_pipelines_and_maps_status() {
-        let (client, mut server) = tokio::io::duplex(1024);
-        let session = RawSftpSession::new(client);
-
-        let (version, _) = tokio::join!(session.init(), async {
-            read_packet(&mut server, 1024).await.unwrap();
-            let version = Bytes::try_from(Packet::Version(Version::new())).unwrap();
-            server.write_all(&version).await.unwrap();
-        });
-        version.unwrap();
-
-        let accepted = session.write_nowait("handle", 0, b"foo").unwrap();
-        let rejected = session.write_nowait("handle", 3, b"bar").unwrap();
-
-        for (offset, code) in [(0, StatusCode::Ok), (3, StatusCode::Failure)] {
-            let mut bytes = read_packet(&mut server, 1024).await.unwrap();
-            let Packet::Write(write) = Packet::try_from(&mut bytes).unwrap() else {
-                panic!("expected write packet");
-            };
-            assert_eq!(write.offset, offset);
-
-            let status = Bytes::try_from(Packet::error(write.id, code)).unwrap();
-            server.write_all(&status).await.unwrap();
-        }
-
-        assert_eq!(accepted.await.unwrap().status_code, StatusCode::Ok);
+        assert!(session.requests.is_empty());
+        session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
+        let read = session.read_submit(&[7], 0, 4).unwrap();
+        assert_eq!(session.requests.len(), 1);
+        drop(read);
+        // Once CLOSE is admitted no READ of the handle is sent.
+        let close = session.close_submit(vec![7]).unwrap();
         assert!(matches!(
-            rejected.await,
-            Err(Error::Status(status)) if status.status_code == StatusCode::Failure
+            session.read_submit(&[7], 0, 4),
+            Err(Error::UnexpectedBehavior(_))
         ));
+        assert_eq!(session.requests.len(), 1);
+        drop(close);
+        session.shutdown().await;
     }
+
     #[tokio::test]
-    async fn timeout_skips_time_in_write_queue() {
-        let (client, mut server) = tokio::io::duplex(64);
+    async fn refused_read_admission_leaves_no_pending_request() {
+        let (client, _peer) = tokio::io::duplex(1);
         let session = RawSftpSession::new(client);
-        session.set_timeout(1);
+        session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
+        for _ in 0..32 {
+            session.tx.send(Bytes::from_static(b"queued")).unwrap();
+        }
+        assert!(matches!(
+            session.read_submit(&[7], 0, 4),
+            Err(Error::Limited(_))
+        ));
+        assert!(session.requests.is_empty());
+        session.shutdown().await;
+    }
 
-        let (version, _) = tokio::join!(session.init(), async {
-            read_packet(&mut server, 1024).await.unwrap();
-            let version = Bytes::try_from(Packet::Version(Version::new())).unwrap();
-            server.write_all(&version).await.unwrap();
-        });
-        version.unwrap();
+    #[tokio::test]
+    async fn a_submitted_read_checks_its_reply_as_read_does() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
+        let reply = |packet: Packet| {
+            let read = session.read_submit(&[7], 0, 4).unwrap();
+            let id = read.id.unwrap();
+            let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+            pending.complete(Ok(packet));
+            read
+        };
+        let data = |data: &[u8]| {
+            Packet::Data(Data {
+                id: 0,
+                data: data.to_vec(),
+            })
+        };
+        assert_eq!(reply(data(b"four")).await.unwrap().data, b"four");
+        assert!(matches!(
+            reply(data(b"fives")).await,
+            Err(Error::UnexpectedPacket)
+        ));
+        assert!(matches!(
+            reply(Packet::status(0, StatusCode::Eof, "end", "")).await,
+            Err(Error::Status(Status {
+                status_code: StatusCode::Eof,
+                ..
+            }))
+        ));
+        session.shutdown().await;
+    }
 
-        let mut writes: Vec<_> = (0..6)
-            .map(|_| session.write_nowait("handle", 0, b"foo").unwrap())
-            .collect();
+    #[tokio::test]
+    async fn failed_close_reply_does_not_restore_an_invalid_handle() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        session.handles.lock().unwrap().insert(vec![128], session.handle_slot().unwrap());
+        let request = session.close_submit(vec![128]).unwrap();
+        let id = request.id.unwrap();
+        let (_, mut reply) = session.requests.remove(&Some(id)).unwrap();
+        reply.complete(Ok(Packet::status(
+            id,
+            StatusCode::Failure,
+            "close failed",
+            "",
+        )));
+        let result = request.await.unwrap();
+        assert!(matches!(
+            result,
+            Packet::Status(Status {
+                status_code: StatusCode::Failure,
+                ..
+            })
+        ));
+        assert!(session.handles.lock().unwrap().is_empty());
+        session.shutdown().await;
+    }
+}
 
-        // Each packet is answered at once, but the queue is written longer than the timeout.
-        let (last, _) = tokio::join!(writes.pop().unwrap(), async {
-            for _ in 0..6 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let mut bytes = read_packet(&mut server, 1024).await.unwrap();
-                let id = Packet::try_from(&mut bytes).unwrap().get_request_id();
-                let status = Bytes::try_from(Packet::error(id, StatusCode::Ok)).unwrap();
-                server.write_all(&status).await.unwrap();
-            }
-        });
-        assert!(last.is_ok());
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn reply_room_follows_the_unread_envelope() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let mut session = RawSftpSession::new(client);
+        session.replies = Arc::new(Semaphore::new(1));
+        let request = session.submit(None).stat("f").unwrap();
+        let id = request.id.unwrap();
+        let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+        pending.complete(Ok(Packet::status(id, StatusCode::Failure, "fixture", "")));
+        assert!(matches!(session.submit(None).stat("another"), Err(Error::ReplyCapacity)));
+        let mut room = Box::pin(session.admission());
+        assert!(room.as_mut().now_or_never().is_none());
+        assert!(matches!(request.await, Err(Error::Status(_))));
+        drop(room.await.unwrap());
+        let budget = session.replies.clone();
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received = delivered.clone();
+        let request = session.submit(None).stat("sink").unwrap().with_sink(CompletionSink::new(move |result| {
+            assert!(matches!(result, Err(Error::Status(_))));
+            assert_eq!(budget.available_permits(), 0, "the original reply still owns its native place");
+            received.store(true, Ordering::Release);
+        }));
+        let id = request.id.unwrap();
+        drop(request);
+        let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+        pending.complete(Ok(Packet::status(id, StatusCode::Failure, "fixture", "")));
+        assert!(delivered.load(Ordering::Acquire));
+        assert_eq!(session.replies.available_permits(), 1);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_closing_handle_owns_room_outside_the_ordinary_reply_count() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let mut session = RawSftpSession::new(client);
+        session.limits.open_handles = Some(1);
+        session.replies = Arc::new(Semaphore::new(1));
+        session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
+        let _stat = session.submit(None).stat("f").unwrap();
+        let close = session.submit(Some(session.close_admission().await.unwrap())).close(vec![7]).unwrap();
+        assert!(matches!(session.handle_slot(), Err(Error::HandleCapacity(1))));
+        let id = close.id.unwrap();
+        let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
+        pending.complete(Ok(Packet::status(id, StatusCode::Ok, "closed", "")));
+        assert!(matches!(session.handle_slot(), Err(Error::HandleCapacity(1))));
+        assert!(close.await.is_ok());
+        assert!(session.handle_slot().is_ok());
+        session.shutdown().await;
+    }
+
+    /// Fill the pending output queue while its writer cannot run.
+    fn fill(session: &RawSftpSession) {
+        for _ in 0..32 {
+            session.tx.send(Bytes::from_static(b"queued")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admission_waits_for_room_and_its_request_is_never_refused_for_room() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        fill(&session);
+        assert!(matches!(
+            session.submit(None).stat("full"),
+            Err(Error::Limited(_))
+        ));
+        let mut room = Box::pin(session.admission());
+        assert!(room.as_mut().now_or_never().is_none());
+        // The writer takes one packet and blocks on the peer, which never reads.
+        let room = room.await.unwrap();
+        assert!(matches!(
+            session.submit(None).stat("full"),
+            Err(Error::Limited(_))
+        ));
+        assert!(session.requests.is_empty());
+        let request = session.submit(Some(room)).stat("admitted").unwrap();
+        assert_eq!(session.requests.len(), 1);
+        drop(request);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_sessions_end_answers_a_waiting_admission() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        fill(&session);
+        let mut room = Box::pin(session.admission());
+        assert!(room.as_mut().now_or_never().is_none());
+        session.close_session().unwrap();
+        assert!(
+            matches!(room.await, Err(Error::NotSent(cause)) if matches!(*cause, Error::Closed))
+        );
+        assert!(matches!(
+            session.admission().await,
+            Err(Error::NotSent(cause)) if matches!(*cause, Error::Closed)
+        ));
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_reserved_request_is_refused_after_close_without_losing_its_handle() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
+        let room = session.admission().now_or_never().unwrap().unwrap();
+        session.close_session().unwrap();
+        assert!(matches!(
+            session.submit(Some(room)).close(vec![7]),
+            Err(Error::NotSent(cause)) if matches!(*cause, Error::Closed)
+        ));
+        assert!(session.requests.is_empty());
+        assert!(session.handles.lock().unwrap().contains_key(&vec![7]));
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unspent_admission_returns_room_without_sending() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        for _ in 0..31 {
+            session.tx.send(Bytes::from_static(b"queued")).unwrap();
+        }
+        let room = session.admission().now_or_never().unwrap().unwrap();
+        assert!(matches!(
+            session.submit(None).stat("full"),
+            Err(Error::Limited(_))
+        ));
+        drop(room);
+        let request = session.submit(None).stat("returned").unwrap();
+        assert_eq!(session.requests.len(), 1);
+        drop(request);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_admitted_request_returns_its_room() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let (other, _other_peer) = tokio::io::duplex(1);
+        let session = RawSftpSession::new(client);
+        let elsewhere = RawSftpSession::new(other);
+        for _ in 0..31 {
+            session.tx.send(Bytes::from_static(b"queued")).unwrap();
+        }
+        let room = session.admission().now_or_never().unwrap().unwrap();
+        // A READ of a handle not held open sends nothing.
+        assert!(matches!(
+            session.submit(Some(room)).read(&[9], 0, 4),
+            Err(Error::UnexpectedBehavior(_))
+        ));
+        let room = session.admission().now_or_never().unwrap().unwrap();
+        // Room in one session admits nothing to another.
+        assert!(matches!(
+            elsewhere.submit(Some(room)).stat("x"),
+            Err(Error::UnexpectedBehavior(_))
+        ));
+        assert!(elsewhere.requests.is_empty());
+        let request = session.submit(None).stat("x").unwrap();
+        assert_eq!(session.requests.len(), 1);
+        drop(request);
+        session.shutdown().await;
+        elsewhere.shutdown().await;
     }
 }

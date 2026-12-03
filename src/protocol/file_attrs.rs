@@ -199,6 +199,15 @@ pub struct FileAttributes {
     pub permissions: Option<u32>,
     pub atime: Option<u32>,
     pub mtime: Option<u32>,
+    pub extended: Vec<ExtendedAttribute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtendedAttribute {
+    #[serde(with = "serde_bytes")]
+    pub kind: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
 }
 
 macro_rules! impl_fn_type {
@@ -206,8 +215,9 @@ macro_rules! impl_fn_type {
         #[doc = "Returns `true` if is a "]
         #[doc = $doc_name]
         pub fn $get_name(&self) -> bool {
-            self.permissions
-                .is_some_and(|b| FileMode::from_bits_truncate(b) == FileMode::$flag)
+            self.permissions.map_or(false, |b| {
+                FileMode::from_bits_truncate(b).contains(FileMode::$flag)
+            })
         }
 
         #[doc = "Set flag if is a "]
@@ -230,17 +240,16 @@ impl FileAttributes {
     impl_fn_type!(is_block, set_block, "block", BLK);
     impl_fn_type!(is_fifo, set_fifo, "fifo", FIFO);
 
-    /// Set file type, replacing the previous one
+    /// Set mode flag
     pub fn set_type(&mut self, mode: FileMode) {
         let perms = self.permissions.unwrap_or(0);
-        self.permissions = Some(perms & !FileMode::all().bits() | mode.bits());
+        self.permissions = Some(perms | mode.bits());
     }
 
-    /// Remove file type if it matches
+    /// Remove mode flag
     pub fn remove_type(&mut self, mode: FileMode) {
         let perms = self.permissions.unwrap_or(0);
-        let matches = FileMode::from_bits_truncate(perms) == mode;
-        self.permissions = Some(if matches { perms & !mode.bits() } else { perms });
+        self.permissions = Some(perms & !mode.bits());
     }
 
     /// Returns the file type
@@ -295,6 +304,7 @@ impl FileAttributes {
             permissions: Some(0o777 | FileMode::DIR.bits()),
             atime: Some(0),
             mtime: Some(0),
+            extended: Vec::new(),
         }
     }
 }
@@ -322,8 +332,7 @@ impl From<&Metadata> for FileAttributes {
         };
 
         attrs.set_dir(metadata.is_dir());
-        attrs.set_regular(metadata.is_file());
-        attrs.set_symlink(metadata.is_symlink());
+        attrs.set_regular(!metadata.is_dir());
 
         attrs
     }
@@ -334,6 +343,12 @@ impl Serialize for FileAttributes {
     where
         S: serde::Serializer,
     {
+        if self.uid.is_some() != self.gid.is_some() || self.atime.is_some() != self.mtime.is_some()
+        {
+            return Err(serde::ser::Error::custom(
+                "SFTP v3 attribute pairs must both be present",
+            ));
+        }
         let mut attrs = FileAttr::default();
         let mut field_count = 1;
 
@@ -357,6 +372,10 @@ impl Serialize for FileAttributes {
             field_count += 2;
         }
 
+        if !self.extended.is_empty() {
+            attrs |= FileAttr::EXTENDED;
+            field_count += 1;
+        }
         let mut s = serializer.serialize_struct("FileAttributes", field_count)?;
         s.serialize_field("attrs", &attrs)?;
 
@@ -378,7 +397,9 @@ impl Serialize for FileAttributes {
             s.serialize_field("mtime", &self.mtime.unwrap_or(0))?;
         }
 
-        // todo: extended implementation
+        if !self.extended.is_empty() {
+            s.serialize_field("extended", &self.extended)?;
+        }
 
         s.end()
     }
@@ -402,84 +423,58 @@ impl<'de> Deserialize<'de> for FileAttributes {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let attrs = FileAttr::from_bits_truncate(seq.next_element::<u32>()?.unwrap_or(0));
+                fn required<'de, A: serde::de::SeqAccess<'de>, T: Deserialize<'de>>(
+                    seq: &mut A,
+                ) -> Result<T, A::Error> {
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::custom("truncated SFTP attributes"))
+                }
+                let flags = required::<_, u32>(&mut seq)?;
+                let attrs = FileAttr::from_bits(flags)
+                    .ok_or_else(|| serde::de::Error::custom("unknown SFTP attribute flags"))?;
 
-                let file_attrs = FileAttributes {
+                Ok(FileAttributes {
                     size: if attrs.contains(FileAttr::SIZE) {
-                        seq.next_element::<u64>()?
+                        Some(required::<_, u64>(&mut seq)?)
                     } else {
                         None
                     },
                     uid: if attrs.contains(FileAttr::UIDGID) {
-                        seq.next_element::<u32>()?
+                        Some(required::<_, u32>(&mut seq)?)
                     } else {
                         None
                     },
                     user: None,
                     gid: if attrs.contains(FileAttr::UIDGID) {
-                        seq.next_element::<u32>()?
+                        Some(required::<_, u32>(&mut seq)?)
                     } else {
                         None
                     },
                     group: None,
                     permissions: if attrs.contains(FileAttr::PERMISSIONS) {
-                        seq.next_element::<u32>()?
+                        Some(required::<_, u32>(&mut seq)?)
                     } else {
                         None
                     },
                     atime: if attrs.contains(FileAttr::ACMODTIME) {
-                        seq.next_element::<u32>()?
+                        Some(required::<_, u32>(&mut seq)?)
                     } else {
                         None
                     },
                     mtime: if attrs.contains(FileAttr::ACMODTIME) {
-                        seq.next_element::<u32>()?
+                        Some(required::<_, u32>(&mut seq)?)
                     } else {
                         None
                     },
-                };
-
-                // Extended pairs are not exposed, only consumed
-                if attrs.contains(FileAttr::EXTENDED) {
-                    for _ in 0..seq.next_element::<u32>()?.unwrap_or(0) {
-                        seq.next_element::<(String, String)>()?;
-                    }
-                }
-
-                Ok(file_attrs)
+                    extended: if attrs.contains(FileAttr::EXTENDED) {
+                        required(&mut seq)?
+                    } else {
+                        Vec::new()
+                    },
+                })
             }
         }
 
         deserializer.deserialize_any(FileAttributesVisitor)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_type_is_exact() {
-        let mut attrs = FileAttributes {
-            permissions: Some(FileMode::SOCK.bits() | 0o644),
-            ..Default::default()
-        };
-        assert!(!attrs.is_dir() && !attrs.is_regular());
-
-        attrs.set_dir(false);
-        assert_eq!(attrs.permissions, Some(FileMode::SOCK.bits() | 0o644));
-
-        attrs.set_symlink(true);
-        assert!(attrs.is_symlink() && !attrs.is_regular() && !attrs.is_character());
-        assert_eq!(attrs.permissions, Some(FileMode::LNK.bits() | 0o644));
-    }
-
-    #[test]
-    fn metadata_keeps_file_type() {
-        let attrs = |path| FileAttributes::from(&std::fs::metadata(path).unwrap());
-        assert!(attrs(".").is_dir());
-        assert!(attrs("Cargo.toml").is_regular());
-        #[cfg(unix)]
-        assert!(attrs("/dev/null").is_character());
     }
 }

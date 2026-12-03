@@ -18,7 +18,7 @@ mod tests {
     use crate::{de, ser};
 
     #[test]
-    fn extended_attrs_are_skipped() {
+    fn extended_attrs_are_preserved() {
         // SIZE | EXTENDED with one pair, then SIZE
         let mut bytes = ser::to_bytes(&(
             (1_u32, 2_u32),
@@ -30,5 +30,8 @@ mod tests {
 
         let sizes: Vec<_> = name.files.iter().map(|f| f.attrs.size).collect();
         assert_eq!(sizes, [Some(10), Some(20)]);
+        assert_eq!(name.files[0].attrs.extended[0].kind, b"k");
+        assert_eq!(name.files[0].attrs.extended[0].data, b"v");
+        assert!(name.files[1].attrs.extended.is_empty());
     }
 }
