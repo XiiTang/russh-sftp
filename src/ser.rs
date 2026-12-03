@@ -14,24 +14,32 @@ pub struct Serializer {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrameLimit {
-    pub(crate) declared: u32,
-    pub(crate) peer: Option<u64>,
+    maximum: u64,
+    client: bool,
 }
 impl FrameLimit {
+    pub(crate) fn client(declared: u32, peer: Option<u64>) -> Self {
+        let maximum = u64::from(declared) + 4;
+        Self { maximum: maximum.min(peer.unwrap_or(maximum)), client: true }
+    }
+
     fn check(self, framed: usize) -> Result<(), Error> {
-        let refusal = if framed.saturating_sub(4) > self.declared as usize {
-            "packet exceeds configured transport bound"
-        } else if self.peer.is_some_and(|limit| framed as u64 > limit) {
-            "packet exceeds server limit"
-        } else {
+        use crate::client::error::Error as ClientError;
+
+        if framed as u64 <= self.maximum {
             return Ok(());
+        }
+        let refusal = if self.client {
+            ClientError::PacketTooLarge { maximum: self.maximum }
+        } else {
+            ClientError::Limited("packet exceeds configured transport bound".into())
         };
-        Err(Error::Client(std::sync::Arc::new(crate::client::error::Error::Limited(refusal.into()))))
+        Err(Error::Client(std::sync::Arc::new(refusal)))
     }
 }
 impl Default for FrameLimit {
     fn default() -> Self {
-        Self { declared: u32::MAX, peer: None }
+        Self { maximum: u64::from(u32::MAX) + 4, client: false }
     }
 }
 impl Serializer {
@@ -420,5 +428,30 @@ mod tests {
         assert_eq!(packet.get_u8(), 42);
         assert_eq!(packet.get_u32(), 123);
         assert!(!packet.has_remaining());
+    }
+
+    #[test]
+    fn client_frame_limit_reports_the_applied_total() {
+        use crate::client::error::Error as ClientError;
+
+        for limit in [
+            FrameLimit::client(16, Some(8)),
+            FrameLimit::client(4, Some(16)),
+        ] {
+            assert_eq!(to_packet_bounded(42, &[0u8; 2], limit).unwrap().len(), 7);
+            assert_eq!(to_packet_bounded(42, &[0u8; 3], limit).unwrap().len(), 8);
+            let error = to_packet_bounded(42, &0u32, limit).unwrap_err();
+            assert!(matches!(
+                ClientError::from(error),
+                ClientError::PacketTooLarge { maximum: 8 }
+            ));
+        }
+        let limit = FrameLimit::client(32, Some(15));
+        assert_eq!(extension_bytes("x", &0u8, limit).unwrap().len(), 1);
+        let error = extension_bytes("x", &[0u8; 2], limit).unwrap_err();
+        assert!(matches!(
+            ClientError::from(error),
+            ClientError::PacketTooLarge { maximum: 15 }
+        ));
     }
 }

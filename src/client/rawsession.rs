@@ -960,7 +960,7 @@ impl RawSftpSession {
     }
 
     fn packet_limit(&self) -> crate::ser::FrameLimit {
-        crate::ser::FrameLimit { declared: self.maximum_packet, peer: self.limits.packet_len }
+        crate::ser::FrameLimit::client(self.maximum_packet, self.limits.packet_len)
     }
 
     /// An OPEN's reply: a HANDLE, which the session then holds open, or a STATUS
@@ -1608,5 +1608,24 @@ mod admission_tests {
         drop(request);
         session.shutdown().await;
         elsewhere.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_oversize_packet_never_registers_and_leaves_room_for_a_fitting_request() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let mut session = RawSftpSession::new(client);
+        session.set_limits(Limits { packet_len: Some(14), ..Limits::default() });
+
+        let room = session.admission().await.unwrap();
+        assert!(matches!(
+            session.submit(Some(room)).opendir("too long"),
+            Err(Error::PacketTooLarge { maximum: 14 })
+        ));
+        assert!(session.requests.is_empty());
+        let room = session.admission().await.unwrap();
+        let request = session.submit(Some(room)).stat(".").unwrap();
+        assert_eq!(session.requests.len(), 1);
+        drop(request);
+        session.shutdown().await;
     }
 }

@@ -23,6 +23,8 @@ pub enum Error {
     Timeout,
     /// Occurs due to exceeding the limits set by the `limits@openssh.com` extension
     Limited(String),
+    /// An outbound packet exceeds the applied maximum, including its length prefix.
+    PacketTooLarge { maximum: u64 },
     /// No room for another ordinary reply.
     ReplyCapacity,
     /// All handle places, including pending opens and closes, are occupied.
@@ -99,6 +101,7 @@ impl std::fmt::Display for Error {
             Self::NotSent(v) => write!(f, "SFTP request not sent: {v}"),
             Self::Timeout => f.write_str("Timeout"),
             Self::Limited(v) => write!(f, "Limit exceeded: {v}"),
+            Self::PacketTooLarge { maximum } => write!(f, "SFTP packet exceeds {maximum} bytes"),
             Self::ReplyCapacity => f.write_str("SFTP ordinary reply capacity reached"),
             Self::HandleCapacity(maximum) => write!(f, "SFTP handle capacity reached ({maximum})"),
             Self::UnexpectedPacket => f.write_str("Unexpected packet"),
