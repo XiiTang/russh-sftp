@@ -132,7 +132,7 @@ impl SftpSession {
     }
 
     /// Requests the remote party for the absolute from the relative path.
-    /// Non-UTF-8 names use replacement characters; RawSftpSession retains the octets.
+    /// Filename identity follows the selected SftpString representation.
     pub async fn canonicalize<T: Into<SftpString>>(&self, path: T) -> SftpResult<String> {
         let name = self.session.realpath(path).await?;
         match name.files.first() {
@@ -178,10 +178,10 @@ impl SftpSession {
     }
 
     /// Returns an iterator over the entries within a directory.
-    /// Non-UTF-8 names use replacement characters; RawSftpSession retains the octets.
+    /// Filename identity follows the selected SftpString representation.
     pub async fn read_dir<P: Into<SftpString>>(&self, path: P) -> SftpResult<ReadDir> {
         let path: SftpString = path.into();
-        let parent = Arc::from(String::from_utf8_lossy(path.as_bytes()).as_ref());
+        let parent = Arc::new(path.clone());
 
         let handle = self.session.opendir(path).await?.handle.into_bytes();
         let mut files = vec![];
@@ -192,7 +192,7 @@ impl SftpSession {
                     files = name
                         .files
                         .into_iter()
-                        .map(|f| (String::from_utf8_lossy(f.filename.as_bytes()).into_owned(), f.attrs))
+                        .map(|f| (f.filename, f.attrs))
                         .chain(files)
                         .collect();
                 }
@@ -210,7 +210,7 @@ impl SftpSession {
     }
 
     /// Reads a symbolic link, returning the file that the link points to.
-    /// Non-UTF-8 names use replacement characters; RawSftpSession retains the octets.
+    /// Filename identity follows the selected SftpString representation.
     pub async fn read_link<P: Into<SftpString>>(&self, path: P) -> SftpResult<String> {
         let name = self.session.readlink(path).await?;
         match name.files.first() {
@@ -288,7 +288,7 @@ impl SftpSession {
     }
 
     /// Expands a `~`/`~user`-prefixed or relative path and returns its canonicalized absolute form.
-    /// Non-UTF-8 names use replacement characters; RawSftpSession retains the octets.
+    /// Filename identity follows the selected SftpString representation.
     /// Returns `Ok(None)` if the remote SFTP server does not support `expand-path@openssh.com` extension v1.
     pub async fn expand_path<P: Into<SftpString>>(&self, path: P) -> SftpResult<Option<String>> {
         if !self.features.expand_path {
