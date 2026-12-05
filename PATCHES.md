@@ -9,6 +9,13 @@ STATUS, ordered opaque VERSION announcements and packet count/trailing-data
 validation. The native packet limit still rejects a length before a payload
 read. The `runtime_contract` regressions exercise these facts.
 
+The current qualification is 43 tests passed at `2c4a0d85` with `raw-string`
+(pool run `rt-130fa86135814ab7b59dab8b557b992f`): the library and the
+`admission`, `close_submit`, `completion_sink`, `runtime_contract` and
+`terminal_errors` targets. Sections that compare with upstream `c2776c64` or
+`e8de8f90`, or cite receipts on those bases, are historical unless they also
+name 4.0.0.
+
 ## Preserve the first transport termination cause
 
 Upstream HEAD `e8de8f903cb019f32beb26cc1195c7c71bef121f` was checked: its reader
@@ -449,9 +456,10 @@ encoder returns `PacketTooLarge { maximum }` before exceeding the smaller
 of its declared cap plus the four-byte prefix and any positive negotiated
 packet cap. Plain payload and server serialization keep their default errors.
 
-Upstream `RawSftpSession::send_bytes` at `c2776c64c27e554dda0e0304925f890833fea5b1`
-checks the already encoded packet's total byte length before registering a
-pending request or enqueuing the bytes, and returns `Limited(String)`.
+Upstream 4.0.0 (`dc679c04`) `RawSftpSession::send_bytes`
+(`src/client/rawsession.rs:293-301`) checks the already encoded packet's total
+byte length before registering a pending request or enqueuing the bytes, and
+returns `Limited(String)`. It did the same at `c2776c64c27e554dda0e0304925f890833fea5b1`.
 The fork's existing incremental encoder still refuses before allocating
 beyond the cap. In both cases the refused request spends no queue slot and
 sends no bytes. This patch changes only the error at that size check. It
@@ -463,5 +471,6 @@ keeps the native handle because its packet is encoded before native admission.
 the exact framed boundary and extension prefix.
 `an_oversize_packet_never_registers_and_leaves_room_for_a_fitting_request`
 checks an oversize OPENDIR followed by the first real request, a fitting STAT.
-The serializer and raw-session regressions passed in Pool on Windows
-(`rt-77be3d69edc04d30b85d4b735957bffb`, 16 passed).
+On 4.0.0 both tests passed in the 43-test run above. Historical, on the
+earlier base: the serializer and raw-session regressions passed in Pool on
+Windows (`rt-77be3d69edc04d30b85d4b735957bffb`, 16 passed).
