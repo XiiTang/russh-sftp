@@ -131,8 +131,9 @@ cover full-queue refusal, cancelled observation and failed STATUS accounting.
 
 ## Expose synchronous READ submission (Boundless #68)
 
-`RawSftpSession::read_submit(&self, handle: &[u8], offset: u64, len: u32)
--> SftpResult<ReadRequest>` admits one READ under the same handle lock
+`Submit::read(self, handle: &[u8], offset: u64, len: u32)
+-> SftpResult<ReadRequest>` (from `RawSftpSession::submit`) admits one READ
+under the same handle lock
 `close_submit` takes: a handle that is not open, or whose CLOSE was admitted,
 sends nothing (`UnexpectedBehavior`), so CLOSE and READ admission of one handle
 are ordered. The public `ReadRequest` future owns the pending reply and checks
@@ -152,8 +153,10 @@ Regression: `cargo +1.97.0 test` passes on macOS arm64 (lib 8, including
 `refused_read_admission_leaves_no_pending_request` and
 `a_submitted_read_checks_its_reply_as_read_does`; the integration tests 1, 4
 and 5), and `cargo +1.97.0 clippy --all-targets` reports nothing. On the
-unchanged fork the regressions do not compile: `read_submit` and
-`ReadRequest` are absent.
+unchanged fork the regressions do not compile: the READ submission and
+`ReadRequest` are absent. The `RawSftpSession::read_submit` shorthand for
+`submit(None).read` was later removed, since Boundless never called it; its
+regressions drive `Submit::read`.
 
 ## Expose the stream's end between packets (Boundless #68)
 
@@ -276,10 +279,10 @@ synchronously. Each `Submit` method sends what the `RawSftpSession` method of
 the same name sends, with the same local checks, and returns a `Request<T>`
 that answers what that method returns (`Request` is `Request<Packet>` by
 default; `ReadRequest` is `Request<Data>`). `Submit::close` and `Submit::read`
-admit as `close_submit` and `read_submit` do, under the handle lock. Without an
+admit as `close_submit` does, under the handle lock. Without an
 admission a full queue still refuses with `Error::Limited`; a refused request
 sends nothing, leaves no pending reply and returns its admission's room. The
-asynchronous methods, `close_submit`, `read_submit`, and `File` delegate to the
+asynchronous methods, `close_submit`, and `File` delegate to the
 same final admission checkpoint. File polls this same admission future before
 creating a request ID or WRITE packet, retaining upstream packet/ACK and
 position accounting and ea996e85's terminal refusal. Synchronous raw methods
@@ -321,8 +324,8 @@ handle set, so `close_submit` refuses it and the server keeps it open.
 
 `client::CompletionSink<T>` (`CompletionSink::new(Fn(T) + Send + Sync)`) is
 installed per request with `Request::with_sink(CompletionSink<SftpResult<T>>)`
-before awaiting, on any `Request<T>` that `submit`, `close_submit` or
-`read_submit` returns. It receives what the request would have answered,
+before awaiting, on any `Request<T>` that `submit` or `close_submit`
+returns. It receives what the request would have answered,
 exactly once: an answer sent after the waiter was dropped or timed out, an
 answer sent but not yet polled when the waiter was dropped (the dropping waiter
 closes then takes), or the session's end while it was pending. An answer the

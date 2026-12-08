@@ -67,7 +67,7 @@ async fn requests_submitted_in_reserved_room_answer_what_their_methods_return() 
                 .await
                 .unwrap();
             assert_eq!(closed.status_code, StatusCode::Ok);
-            assert!(session.read_submit(opened.handle.as_bytes(), 0, 4).is_err());
+            assert!(session.submit(None).read(opened.handle.as_bytes(), 0, 4).is_err());
             session.shutdown().await;
         };
         let broker = async {

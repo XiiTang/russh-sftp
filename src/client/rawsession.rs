@@ -515,7 +515,12 @@ impl Submit<'_> {
         Ok(request)
     }
 
-    /// As [`RawSftpSession::read_submit`]: only for a handle this session holds open.
+    /// Submit READ synchronously for a handle this session holds open, returning
+    /// ownership of the pending reply.
+    ///
+    /// Admission shares [`RawSftpSession::close_submit`]'s handle lock: once CLOSE
+    /// of a handle was admitted, no READ of it is sent. A handle not open, or a
+    /// refused admission, sends nothing and leaves no pending request.
     pub fn read(self, handle: &[u8], offset: u64, len: u32) -> SftpResult<ReadRequest> {
         let handles = self.session.handles.lock().unwrap();
         if !handles.contains_key(handle) {
@@ -1106,16 +1111,6 @@ impl RawSftpSession {
             .await
     }
 
-    /// Submit READ synchronously for a handle this session holds open, returning
-    /// ownership of the pending reply.
-    ///
-    /// Admission shares [`Self::close_submit`]'s handle lock: once CLOSE of a
-    /// handle was admitted, no READ of it is sent. A handle not open, or a refused
-    /// admission, sends nothing and leaves no pending request.
-    pub fn read_submit(&self, handle: &[u8], offset: u64, len: u32) -> SftpResult<ReadRequest> {
-        self.submit(None).read(handle, offset, len)
-    }
-
     pub async fn write<H: Into<Vec<u8>>>(
         &self,
         handle: H,
@@ -1347,18 +1342,18 @@ mod close_admission_tests {
         let (client, _peer) = tokio::io::duplex(1);
         let session = RawSftpSession::new(client);
         assert!(matches!(
-            session.read_submit(&[7], 0, 4),
+            session.submit(None).read(&[7], 0, 4),
             Err(Error::UnexpectedBehavior(_))
         ));
         assert!(session.requests.is_empty());
         session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
-        let read = session.read_submit(&[7], 0, 4).unwrap();
+        let read = session.submit(None).read(&[7], 0, 4).unwrap();
         assert_eq!(session.requests.len(), 1);
         drop(read);
         // Once CLOSE is admitted no READ of the handle is sent.
         let close = session.close_submit(vec![7]).unwrap();
         assert!(matches!(
-            session.read_submit(&[7], 0, 4),
+            session.submit(None).read(&[7], 0, 4),
             Err(Error::UnexpectedBehavior(_))
         ));
         assert_eq!(session.requests.len(), 1);
@@ -1375,7 +1370,7 @@ mod close_admission_tests {
             session.tx.send(Bytes::from_static(b"queued")).unwrap();
         }
         assert!(matches!(
-            session.read_submit(&[7], 0, 4),
+            session.submit(None).read(&[7], 0, 4),
             Err(Error::Limited(_))
         ));
         assert!(session.requests.is_empty());
@@ -1388,7 +1383,7 @@ mod close_admission_tests {
         let session = RawSftpSession::new(client);
         session.handles.lock().unwrap().insert(vec![7], session.handle_slot().unwrap());
         let reply = |packet: Packet| {
-            let read = session.read_submit(&[7], 0, 4).unwrap();
+            let read = session.submit(None).read(&[7], 0, 4).unwrap();
             let id = read.id.unwrap();
             let (_, mut pending) = session.requests.remove(&Some(id)).unwrap();
             pending.complete(Ok(packet));
