@@ -360,3 +360,77 @@ async fn graceful_close_drains_accepted_output_while_an_unspent_admission_is_hel
     assert!(matches!(request.await, Err(Error::Closed)));
     session.shutdown().await;
 }
+
+struct Terminal {
+    cause: Option<Error>,
+    wake: oneshot::Sender<Error>,
+}
+
+impl client::TerminalRecipient for Terminal {
+    fn deposit(&mut self, cause: Error) {
+        assert!(self.cause.replace(cause).is_none());
+    }
+
+    fn wake(self: Box<Self>) {
+        self.wake.send(self.cause.unwrap()).unwrap();
+    }
+}
+
+fn observed(
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+) -> (RawSftpSession, oneshot::Receiver<Error>) {
+    let (wake, rx) = oneshot::channel();
+    let sink = Terminal { cause: None, wake };
+    (
+        RawSftpSession::new_with_terminal(stream, Default::default(), Some(Box::new(sink))),
+        rx,
+    )
+}
+
+#[tokio::test]
+async fn terminal_recipient_retains_parser_failure_without_requests() {
+    let (stream, mut peer) = tokio::io::duplex(128);
+    peer.write_all(&[0, 0, 0, 1, 255]).await.unwrap();
+    let (session, cause) = observed(stream);
+    let Error::Protocol(first) = cause.await.unwrap() else {
+        panic!("parser failure")
+    };
+    session.shutdown().await;
+    let Error::NotSent(end) = session.init().await.unwrap_err() else {
+        panic!("sent after failure")
+    };
+    assert!(matches!(&*end, Error::Protocol(error) if Arc::ptr_eq(error, &first)));
+}
+
+#[tokio::test]
+async fn terminal_recipient_precedes_writer_failure_sweep() {
+    let (_release, gate) = oneshot::channel();
+    let (session, mut cause) = observed(Fault {
+        gate,
+        writes: Arc::new(AtomicUsize::new(0)),
+        written: Arc::new(Notify::new()),
+        write_failure: true,
+    });
+    let error = session.init().await.unwrap_err();
+    let Error::IO(first) = cause.try_recv().unwrap() else {
+        panic!("write failure")
+    };
+    assert!(matches!(error, Error::IO(error) if Arc::ptr_eq(&error, &first)));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_recipient_observes_local_close_and_drop_synchronously() {
+    for explicit in [true, false] {
+        let (stream, _peer) = tokio::io::duplex(128);
+        let (session, mut cause) = observed(stream);
+        if explicit {
+            session.close_session().unwrap();
+            assert!(matches!(cause.try_recv(), Ok(Error::Closed)));
+            session.shutdown().await;
+        } else {
+            drop(session);
+            assert!(matches!(cause.try_recv(), Ok(Error::Closed)));
+        }
+    }
+}

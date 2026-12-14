@@ -477,3 +477,18 @@ checks an oversize OPENDIR followed by the first real request, a fitting STAT.
 On 4.0.0 both tests passed in the 43-test run above. Historical, on the
 earlier base: the serializer and raw-session regressions passed in Pool on
 Windows (`rt-77be3d69edc04d30b85d4b735957bffb`, 16 passed).
+
+## First terminal recipient
+
+Boundless `src/protocols/ssh/sftp.rs` and `ssh/sftp/native_end.rs` need the
+first transport cause during initialization and before the pending request
+sweep, even with no IDs. Upstream 4.0.0 has no such recipient. The optional
+raw constructor binds it before either half starts. Terminal installation
+deposits once under admission exclusion and wakes the publisher after unlock.
+The same cause still reaches refused sends and pending requests. Local close
+still drains accepted packets. Shutdown still cancels and joins both halves.
+Reader, write and shutdown failures keep their first cause. Request timeouts,
+cancellation and retry behavior are unchanged.
+
+The `terminal_recipient` cases in `tests/terminal_errors.rs` cover an idle
+parser failure, writer failure during INIT, explicit close and Drop.

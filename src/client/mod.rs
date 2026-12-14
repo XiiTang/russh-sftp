@@ -112,12 +112,45 @@ impl std::fmt::Debug for Admission {
     }
 }
 
+/// Receives the first raw session end independently of request delivery.
+pub trait TerminalRecipient: Send {
+    /// Store the cause synchronously under admission exclusion. Do not block,
+    /// wake tasks or call back into the session here.
+    fn deposit(&mut self, cause: error::Error);
+    /// Signal the publisher after admission exclusion has been released.
+    fn wake(self: Box<Self>);
+}
+
+struct Terminal {
+    cause: Option<error::Error>,
+    recipient: Option<Box<dyn TerminalRecipient>>,
+}
+
+impl Terminal {
+    fn install(terminal: &Mutex<Self>, cause: error::Error) -> error::Error {
+        let mut state = terminal.lock().unwrap();
+        if let Some(first) = &state.cause {
+            return first.clone();
+        }
+        let mut recipient = state.recipient.take();
+        if let Some(sink) = &mut recipient {
+            sink.deposit(cause.clone());
+        }
+        state.cause = Some(cause.clone());
+        drop(state);
+        if let Some(sink) = recipient {
+            sink.wake();
+        }
+        cause
+    }
+}
+
 pub struct Driver {
     tx: mpsc::Sender<Bytes>,
     stop: CancellationToken,
     pub(crate) closing: CancellationToken,
     tasks: tokio::sync::Mutex<Vec<runtime::JoinHandle<()>>>,
-    terminal: Arc<Mutex<Option<error::Error>>>,
+    terminal: Arc<Mutex<Terminal>>,
 }
 impl Driver {
     pub fn is_closed(&self) -> bool {
@@ -141,6 +174,7 @@ impl Driver {
                     terminal
                         .lock()
                         .unwrap()
+                        .cause
                         .clone()
                         .unwrap_or(error::Error::Closed),
                 ))
@@ -152,7 +186,7 @@ impl Driver {
                 _ = closing.cancelled() => Err(ended()),
                 permit = tx.reserve_owned() => {
                     let permit = permit.map_err(|_| ended())?;
-                    if terminal.lock().unwrap().is_some() {
+                    if terminal.lock().unwrap().cause.is_some() {
                         return Err(ended());
                     }
                     Ok(Admission(permit, None))
@@ -174,7 +208,7 @@ impl Driver {
         // Serialize admission with publishing termination. A successful enqueue
         // may already have reached the wire; a refused enqueue never has.
         let terminal = self.terminal.lock().unwrap();
-        if let Some(error) = &*terminal {
+        if let Some(error) = &terminal.cause {
             return Err(error::Error::NotSent(Arc::new(error.clone())));
         }
         match admission {
@@ -196,10 +230,7 @@ impl Driver {
         }
     }
     pub fn close(&self) {
-        self.terminal
-            .lock()
-            .unwrap()
-            .get_or_insert(error::Error::Closed);
+        Terminal::install(&self.terminal, error::Error::Closed);
         self.closing.cancel();
     }
     pub async fn shutdown(&self) {
@@ -216,7 +247,20 @@ impl Drop for Driver {
     }
 }
 
-pub fn run_with_config<S, H>(stream: S, mut handler: H, config: &Config) -> Driver
+pub fn run_with_config<S, H>(stream: S, handler: H, config: &Config) -> Driver
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler + Send + 'static,
+{
+    run_with_terminal(stream, handler, config, None)
+}
+
+fn run_with_terminal<S, H>(
+    stream: S,
+    mut handler: H,
+    config: &Config,
+    recipient: Option<Box<dyn TerminalRecipient>>,
+) -> Driver
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send + 'static,
@@ -232,27 +276,25 @@ where
     let closing = CancellationToken::new();
     let writer_closing = closing.clone();
     let reader_closing = closing.clone();
-    let terminal = Arc::new(Mutex::new(None));
+    let terminal = Arc::new(Mutex::new(Terminal {
+        cause: None,
+        recipient,
+    }));
     let read_terminal = terminal.clone();
     let write_terminal = terminal.clone();
     let reader = runtime::spawn(async move {
-        loop {
+        let cause = loop {
             select! {
                 result = process_handler(&mut rd, &mut handler, maximum) => {
                     if let Err(err) = result {
-                        read_terminal.lock().unwrap().get_or_insert(err.into());
-                        break;
+                        break err.into();
                     }
                 },
-                _ = rc.cancelled() => break,
+                _ = rc.cancelled() => break error::Error::Closed,
             }
-        }
+        };
 
-        let error = read_terminal
-            .lock()
-            .unwrap()
-            .get_or_insert(error::Error::Closed)
-            .clone();
+        let error = Terminal::install(&read_terminal, cause);
         reader_closing.cancel();
         handler.closed(error);
         rc.cancel();
@@ -276,14 +318,14 @@ where
                     let data = data.unwrap_or_default();
                     if data.is_empty() {
                         select! { result = wr.shutdown() => {
-                            if let Err(error) = result { write_terminal.lock().unwrap().get_or_insert(error.into()); }
+                            if let Err(error) = result { Terminal::install(&write_terminal, error.into()); }
                         }, _ = wc.cancelled() => {} }
                         break;
                     }
 
                     select! {
                         result = wr.write_all(&data[..]) => if let Err(error) = result {
-                            write_terminal.lock().unwrap().get_or_insert(error.into());
+                            Terminal::install(&write_terminal, error.into());
                             break;
                         },
                         _ = wc.cancelled() => break,
@@ -300,10 +342,7 @@ where
             }
         }
 
-        write_terminal
-            .lock()
-            .unwrap()
-            .get_or_insert(error::Error::Closed);
+        Terminal::install(&write_terminal, error::Error::Closed);
         writer_closing.cancel();
         wc.cancel();
         debug!("write half of sftp stream ended");

@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{error::Error, runtime, Admission, Handler};
 use crate::{
-    client::{run_with_config, Config},
+    client::{run_with_terminal, Config, Terminal, TerminalRecipient},
     de,
     extensions::{
         self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension, Statvfs,
@@ -152,7 +152,7 @@ pub struct Request<T = Packet> {
     timeout: Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>,
     completed: bool,
     closing_handle: bool,
-    terminal: Arc<Mutex<Option<Error>>>,
+    terminal: Arc<Mutex<Terminal>>,
     reply: Reply<T>,
     disposition: Disposition,
 }
@@ -187,6 +187,7 @@ impl<T> Request<T> {
                 .terminal
                 .lock()
                 .unwrap()
+                .cause
                 .clone()
                 .unwrap_or(Error::Closed)),
             Err(error) => Err(error),
@@ -885,6 +886,18 @@ impl RawSftpSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::new_with_terminal(stream, cfg, None)
+    }
+
+    /// Bind the first terminal recipient before either transport half starts.
+    pub fn new_with_terminal<S>(
+        stream: S,
+        cfg: Config,
+        recipient: Option<Box<dyn TerminalRecipient>>,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let req_map = Arc::new(HashMap::new());
         let inner = SessionInner {
             version: None,
@@ -892,7 +905,7 @@ impl RawSftpSession {
         };
 
         Self {
-            tx: run_with_config(stream, inner, &cfg),
+            tx: run_with_terminal(stream, inner, &cfg, recipient),
             requests: req_map,
             next_req_id: AtomicU64::new(1),
             handles: Default::default(),
@@ -930,7 +943,7 @@ impl RawSftpSession {
             let reply = tokio::select! {
                 biased;
                 _ = closing.cancelled() => {
-                    let end = terminal.lock().unwrap().clone().unwrap_or(Error::Closed);
+                    let end = terminal.lock().unwrap().cause.clone().unwrap_or(Error::Closed);
                     return Err(Error::NotSent(Arc::new(end)));
                 }
                 permit = replies.acquire_owned() => permit.expect("only session end stops the waiter"),
