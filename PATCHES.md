@@ -492,3 +492,14 @@ cancellation and retry behavior are unchanged.
 
 The `terminal_recipient` cases in `tests/terminal_errors.rs` cover an idle
 parser failure, writer failure during INIT, explicit close and Drop.
+
+## Apply LIMITS at reply correlation
+
+The raw submission API added here can deliver a buffered reply on Request
+drop after a later reply has reached its sink. Submit::limits_with registers
+a success observer before enqueue. SessionInner::reply publishes the four
+decoded limits in match order before handoff, so later admission can use the
+current packet, read, write and handle caps even after caller departure.
+This extends the local admission API. Retire it when the client offers
+equivalent ordered publication. The regression is
+admission_tests::limits_publish_in_match_order_before_sink_delivery.

@@ -95,8 +95,11 @@ fn dispose(disposition: &Disposition, result: SftpResult<Envelope>) {
     }
 }
 
+type LimitsObserver = Box<dyn FnOnce(Limits) + Send + Sync>;
+
 /// A request's pending reply, held until its answer, or the session's end, is handed over.
 struct Pending {
+    limits: Option<LimitsObserver>,
     sender: Option<oneshot::Sender<SftpResult<Envelope>>>,
     reply: Option<OwnedSemaphorePermit>,
     handle: Option<Arc<HandleSlot>>,
@@ -252,6 +255,16 @@ impl SessionInner {
             return Err(Error::UnexpectedPeerPacket("response before VERSION".into()));
         }
         if let Some((_, mut pending)) = self.requests.remove(&id) {
+            // The waiter may install its sink after a subsequent reply has
+            // been consumed. Apply limits here, in the reader's match order.
+            if let (Some(publish), Packet::ExtendedReply(reply)) = (pending.limits.take(), &packet) {
+                // Four uint64 fields. Do not copy an oversized peer payload.
+                if reply.data.len() == 32 {
+                    if let Ok(value) = decode_extension::<LimitsExtension>(reply.data.clone()) {
+                        publish(value.into());
+                    }
+                }
+            }
             // A waiter that has gone hands the answer to its sink, if any.
             pending.complete(Ok(packet));
             return Ok(());
@@ -419,13 +432,14 @@ fn extension_reply<T: serde::de::DeserializeOwned>(result: Packet) -> SftpResult
 /// returned.
 #[must_use = "submit one request"]
 pub struct Submit<'a> {
+    limits: Option<LimitsObserver>,
     session: &'a RawSftpSession,
     admission: Option<Admission>,
 }
 
 impl Submit<'_> {
     fn send<T>(self, id: Option<u32>, packet: Packet, reply: Reply<T>) -> SftpResult<Request<T>> {
-        self.session.send_bytes(id, packet.encode_with_limit(self.session.packet_limit())?, self.admission, reply, None)
+        self.session.send_bytes(id, packet.encode_with_limit(self.session.packet_limit())?, self.admission, reply, None, self.limits)
     }
 
     fn extension<T>(self, request: &str, data: Vec<u8>, reply: Reply<T>) -> SftpResult<Request<T>> {
@@ -511,6 +525,7 @@ impl Submit<'_> {
             self.admission,
             reply,
             Some(slot),
+            None,
         )?;
         handles.remove(&handle);
         Ok(request)
@@ -815,6 +830,17 @@ impl Submit<'_> {
         self.extension(&request.into(), data, Arc::new(Ok))
     }
 
+    /// Observe a decoded LIMITS success before handing it to the waiter
+    /// or its sink. The observer runs synchronously on the reader outside
+    /// the request map lock and must not wait for another reply.
+    pub fn limits_with(
+        mut self,
+        publish: impl FnOnce(Limits) + Send + Sync + 'static,
+    ) -> SftpResult<Request<LimitsExtension>> {
+        self.limits = Some(Box::new(publish));
+        self.limits()
+    }
+
     pub fn limits(self) -> SftpResult<Request<LimitsExtension>> {
         self.extension(extensions::LIMITS, vec![], Arc::new(extension_reply))
     }
@@ -966,6 +992,7 @@ impl RawSftpSession {
         Submit {
             session: self,
             admission,
+            limits: None,
         }
     }
 
@@ -1009,6 +1036,7 @@ impl RawSftpSession {
         mut admission: Option<Admission>,
         reply: Reply<T>,
         closing_handle: Option<Arc<HandleSlot>>,
+        limits: Option<LimitsObserver>,
     ) -> SftpResult<Request<T>> {
         let waited = admission.as_mut().and_then(Admission::take_reply);
         let is_close = closing_handle.is_some();
@@ -1039,6 +1067,7 @@ impl RawSftpSession {
         match self.requests.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(Pending {
+                    limits,
                     sender: Some(tx),
                     reply: reply_room,
                     handle: closing_handle,
@@ -1155,6 +1184,7 @@ impl RawSftpSession {
             WriteRef { id, handle, offset, data }.encode_with_limit(self.packet_limit())?,
             Some(admission),
             Arc::new(Ok),
+            None,
             None,
         )
     }
@@ -1454,6 +1484,51 @@ mod close_admission_tests {
 mod admission_tests {
     use super::*;
     use futures::FutureExt;
+
+    #[tokio::test]
+    async fn limits_publish_in_match_order_before_sink_delivery() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let session = RawSftpSession::new(client);
+        let mut reader = SessionInner {
+            version: Some(3),
+            requests: session.requests.clone(),
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let submit = || {
+            let seen = events.clone();
+            session.submit(None).limits_with(move |limits| {
+                seen.lock().unwrap().push(limits.write_len.unwrap());
+            }).unwrap()
+        };
+        let a = submit();
+        let b = submit();
+        let sink = |mark| {
+            let seen = events.clone();
+            CompletionSink::new(move |result: SftpResult<LimitsExtension>| {
+                result.unwrap();
+                seen.lock().unwrap().push(mark);
+            })
+        };
+        let b_id = b.id.unwrap();
+        drop(b.with_sink(sink(30)));
+        for (id, write) in [(a.id.unwrap(), 8), (b_id, 3)] {
+            let data = [0u64, 0, write, 0].into_iter().flat_map(u64::to_be_bytes).collect();
+            reader.reply(Some(id), ExtendedReply { id, data }.into()).unwrap();
+        }
+        assert_eq!(*events.lock().unwrap(), [8, 3, 30]);
+        drop(a.with_sink(sink(80)));
+        assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80]);
+        let malformed = submit();
+        let id = malformed.id.unwrap();
+        reader.reply(Some(id), ExtendedReply { id, data: vec![0; 33] }.into()).unwrap();
+        assert!(matches!(malformed.await, Err(Error::UnexpectedPacket)));
+        let denied = submit();
+        let id = denied.id.unwrap();
+        reader.reply(Some(id), Packet::status(id, StatusCode::Failure, "denied", "")).unwrap();
+        assert!(matches!(denied.await, Err(Error::Status(s)) if s.status_code == StatusCode::Failure));
+        assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80]);
+        session.shutdown().await;
+    }
 
     #[tokio::test]
     async fn reply_room_follows_the_unread_envelope() {
