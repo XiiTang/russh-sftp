@@ -1,3 +1,4 @@
+mod support;
 use bytes::{Buf, Bytes};
 use russh_sftp::{
     client::{Config, RawSftpSession},
@@ -75,15 +76,23 @@ fn malformed_attributes_counts_and_trailing_data_are_rejected() {
 
 #[tokio::test]
 async fn cancelling_blocked_writer_joins_both_halves() {
-    let (client, _peer) = tokio::io::duplex(1);
-    let session = RawSftpSession::new(client);
-    let mut init = Box::pin(session.init());
-    tokio::select! { _ = &mut init => panic!("peer has not read INIT"), _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {} }
-    tokio::time::timeout(std::time::Duration::from_millis(250), session.shutdown())
-        .await
-        .unwrap();
-    assert!(init.await.is_err());
-    assert!(session.is_closed());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (client, blocked) = support::blocked_writer();
+        let session = RawSftpSession::new(client);
+        let mut init = Box::pin(session.init());
+        tokio::select! {
+            result = &mut init => panic!("INIT completed before shutdown: {result:?}"),
+            ready = blocked => ready.unwrap(),
+        }
+        session.shutdown().await;
+        assert!(matches!(
+            init.await,
+            Err(russh_sftp::client::error::Error::Closed)
+        ));
+        assert!(session.is_closed());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

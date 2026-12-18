@@ -503,3 +503,11 @@ current packet, read, write and handle caps even after caller departure.
 This extends the local admission API. Retire it when the client offers
 equivalent ordered publication. The regression is
 admission_tests::limits_publish_in_match_order_before_sink_delivery.
+
+### Evidence for shutdown during a partial write
+
+Boundless SSH SFTP teardown relies on shutdown joining the transport even
+when the stream cannot take another byte. The runtime_contract INIT and
+terminal_errors queue tests now wait for the second write poll to block
+after a partial write. They check Closed, full queue Limited, joined shutdown
+and subsequent NotSent. This changes only fork tests.

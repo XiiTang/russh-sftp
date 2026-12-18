@@ -1,3 +1,4 @@
+mod support;
 use russh_sftp::client::{self, error::Error, RawSftpSession};
 use std::{
     io,
@@ -168,20 +169,22 @@ impl client::Handler for Handler {
 }
 #[tokio::test]
 async fn full_and_closed_output_are_distinct_and_blocked_write_can_join() {
-    let (stream, _peer) = tokio::io::duplex(1);
-    let driver = client::run(stream, Handler);
-    let mut last = Ok(());
-    for _ in 0..34 {
-        last = driver.send(bytes::Bytes::from_static(b"blocked"));
-    }
-    assert!(matches!(last, Err(Error::Limited(_))));
-    tokio::time::timeout(std::time::Duration::from_secs(2), driver.shutdown())
-        .await
-        .unwrap();
-    assert!(matches!(
-        driver.send(bytes::Bytes::from_static(b"later")),
-        Err(Error::NotSent(_))
-    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (stream, blocked) = support::blocked_writer();
+        let driver = client::run(stream, Handler);
+        let send = || driver.send(bytes::Bytes::from_static(b"blocked"));
+        send().unwrap();
+        blocked.await.unwrap();
+        // The first packet is in write_all. All 32 queue slots are now free.
+        for _ in 0..32 {
+            send().unwrap();
+        }
+        assert!(matches!(send(), Err(Error::Limited(_))));
+        driver.shutdown().await;
+        assert!(matches!(send(), Err(Error::NotSent(_))));
+    })
+    .await
+    .unwrap();
 }
 #[tokio::test]
 async fn duplicate_init_does_not_remove_the_original_waiter() {
