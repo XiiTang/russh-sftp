@@ -245,9 +245,6 @@ impl TryFrom<&mut Bytes> for Packet {
             _ => return Err(Error::BadMessage("unknown type".to_owned())),
         };
 
-        if !bytes.is_empty() {
-            return Err(Error::BadMessage("trailing SFTP packet data".into()));
-        }
         Ok(request)
     }
 }

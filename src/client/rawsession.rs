@@ -258,9 +258,10 @@ impl SessionInner {
             // The waiter may install its sink after a subsequent reply has
             // been consumed. Apply limits here, in the reader's match order.
             if let (Some(publish), Packet::ExtendedReply(reply)) = (pending.limits.take(), &packet) {
-                // Four uint64 fields. Do not copy an oversized peer payload.
-                if reply.data.len() == 32 {
-                    if let Ok(value) = decode_extension::<LimitsExtension>(reply.data.clone()) {
+                // Four uint64 fields, followed by bytes the answer also ignores.
+                // Copy only the fields, not an oversized peer payload.
+                if let Some(fields) = reply.data.get(..32) {
+                    if let Ok(value) = decode_extension::<LimitsExtension>(fields.to_vec()) {
                         publish(value.into());
                     }
                 }
@@ -1333,12 +1334,7 @@ impl Drop for RawSftpSession {
 
 fn decode_extension<T: serde::de::DeserializeOwned>(data: Vec<u8>) -> SftpResult<T> {
     let mut bytes = Bytes::from(data);
-    let result = de::from_bytes(&mut bytes)
-        .map_err(|error| Error::CorrelatedProtocol(Arc::new(error)))?;
-    if !bytes.is_empty() {
-        return Err(Error::UnexpectedPacket);
-    }
-    Ok(result)
+    de::from_bytes(&mut bytes).map_err(|error| Error::CorrelatedProtocol(Arc::new(error)))
 }
 
 #[cfg(test)]
@@ -1518,15 +1514,22 @@ mod admission_tests {
         assert_eq!(*events.lock().unwrap(), [8, 3, 30]);
         drop(a.with_sink(sink(80)));
         assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80]);
-        let malformed = submit();
-        let id = malformed.id.unwrap();
-        reader.reply(Some(id), ExtendedReply { id, data: vec![0; 33] }.into()).unwrap();
-        assert!(matches!(malformed.await, Err(Error::UnexpectedPacket)));
+        let longer = submit();
+        let id = longer.id.unwrap();
+        let mut data: Vec<u8> = [0u64, 0, 5, 0].into_iter().flat_map(u64::to_be_bytes).collect();
+        data.push(9);
+        reader.reply(Some(id), ExtendedReply { id, data }.into()).unwrap();
+        assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80, 5]);
+        assert_eq!(longer.await.unwrap().max_write_len, 5);
+        let short = submit();
+        let id = short.id.unwrap();
+        reader.reply(Some(id), ExtendedReply { id, data: vec![0; 31] }.into()).unwrap();
+        assert!(matches!(short.await, Err(Error::CorrelatedProtocol(_))));
         let denied = submit();
         let id = denied.id.unwrap();
         reader.reply(Some(id), Packet::status(id, StatusCode::Failure, "denied", "")).unwrap();
         assert!(matches!(denied.await, Err(Error::Status(s)) if s.status_code == StatusCode::Failure));
-        assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80]);
+        assert_eq!(*events.lock().unwrap(), [8, 3, 30, 80, 5]);
         session.shutdown().await;
     }
 

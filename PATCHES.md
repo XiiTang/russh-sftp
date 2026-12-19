@@ -5,9 +5,14 @@ The fork is based on the published 4.0.0 crate source
 release's `raw-string` feature for exact NAME filenames and path inputs.
 The release supplies opaque handles and decodes NAME longnames for display.
 Retained wire codec patches preserve binary extended attributes, unknown numeric
-STATUS, ordered opaque VERSION announcements and packet count/trailing-data
-validation. The native packet limit still rejects a length before a payload
-read. The `runtime_contract` regressions exercise these facts.
+STATUS, ordered opaque VERSION announcements and packet count validation. As in
+upstream 4.0.0, a packet decodes from its fields and bytes after them are
+ignored: the SFTP draft states no requirement for their receiver, and
+OpenSSH's client reads its fields without checking the remainder. Boundless's
+SSH SFTP driver keeps the Session when a reply carries such bytes. The native
+packet limit still rejects a length before a payload read. The
+`runtime_contract` regressions exercise these facts, including
+`replies_with_trailing_bytes_answer_their_fields`.
 
 The current qualification is 43 tests passed at `2c4a0d85` with `raw-string`
 (pool run `rt-130fa86135814ab7b59dab8b557b992f`): the library and the
@@ -69,12 +74,12 @@ The existing duplicate-init test keeps the local duplicate request refusal.
 ## Distinguish malformed correlated extension replies
 
 LIMITS and STATVFS used `decode_extension` while FSTATVFS duplicated its
-body decoding and trailing-data check. All three now use that entry. FSTATVFS
-keeps its STATUS arm, including STATUS OK as a status result. A body codec
-failure carries its original codec source in `CorrelatedProtocol`. Trailing
-bytes keep the existing correlated `UnexpectedPacket` refusal. Boundless
-uses this origin to end the affected Session without using the reply error
-as the raw transport's first cause.
+body decoding. All three now use that entry. FSTATVFS keeps its STATUS arm,
+including STATUS OK as a status result. A body codec failure, such as a
+short body, carries its original codec source in `CorrelatedProtocol`.
+Bytes after the body are ignored, as upstream decodes them. Boundless's
+`ssh/sftp/native_end.rs` uses this origin to end the affected Session
+without using the reply error as the raw transport's first cause.
 
 Upstream `dc679c04` decodes LIMITS and STATVFS after the original Request
 takes its reply. An error returns from that future. Its raw reader ends the
@@ -89,6 +94,8 @@ latches the first cause and preserves it through direct fanout and `NotSent`.
 `tests/terminal_errors.rs::fstatvfs_uses_the_correlated_extension_decoder_and_keeps_status`
 checks the marker and codec source for short LIMITS, STATVFS and FSTATVFS
 bodies, the open raw session, and the original FSTATVFS STATUS arm.
+`runtime_contract::replies_with_trailing_bytes_answer_their_fields` checks
+that a LIMITS body with a trailing byte answers its four fields.
 `malformed_and_truncated_responses_retain_the_driver_reason` checks the
 separate direct and wrapped raw origin.
 
@@ -500,9 +507,13 @@ drop after a later reply has reached its sink. Submit::limits_with registers
 a success observer before enqueue. SessionInner::reply publishes the four
 decoded limits in match order before handoff, so later admission can use the
 current packet, read, write and handle caps even after caller departure.
-This extends the local admission API. Retire it when the client offers
-equivalent ordered publication. The regression is
-admission_tests::limits_publish_in_match_order_before_sink_delivery.
+It publishes the same complete reply the answer decodes: the first four
+uint64 fields, copied without the bytes after them. A short or refused reply
+publishes nothing. Boundless's `ssh/sftp.rs` `limits_with` caller installs
+limits only through this observer. This extends the local admission API.
+Retire it when the client offers equivalent ordered publication. The
+regression is admission_tests::limits_publish_in_match_order_before_sink_delivery,
+which includes a reply with a trailing byte and a short reply.
 
 ### Evidence for shutdown during a partial write
 
