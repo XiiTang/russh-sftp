@@ -112,6 +112,16 @@ async fn replies_with_trailing_bytes_answer_their_fields() {
         assert_eq!(status.status_code, StatusCode::Ok);
         assert_eq!(status.error_message, "done");
 
+        let (read, ()) = tokio::join!(session.read(vec![7, 8], 0, 1), async {
+            let id = request_id(&mut peer).await;
+            let reply = Bytes::try_from(Packet::status(id, StatusCode::Ok, "done", "en")).unwrap();
+            peer.write_all(&reply).await.unwrap();
+        });
+        assert!(matches!(
+            read,
+            Err(russh_sftp::client::error::Error::Status(status)) if status.status_code == StatusCode::Ok
+        ));
+
         let (handle, ()) = tokio::join!(
             session.open("file", OpenFlags::READ, FileAttributes::default()),
             async {

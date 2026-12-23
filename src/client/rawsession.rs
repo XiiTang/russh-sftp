@@ -349,9 +349,9 @@ impl From<LimitsExtension> for Limits {
 }
 
 /// Implements raw work with the protocol in request-response format.
-/// If the server returns a `Status` packet and it has the code Ok
-/// then the packet is returned as Ok in other error cases
-/// the packet is stored as Err.
+/// Requests expecting STATUS return an OK status as success.
+/// READ expects DATA. Every STATUS reply to READ returns [`Error::Status`],
+/// including OK and EOF. EOF signals the end of the file.
 pub struct RawSftpSession {
     tx: super::Driver,
     requests: Arc<SharedRequests>,

@@ -522,3 +522,11 @@ when the stream cannot take another byte. The runtime_contract INIT and
 terminal_errors queue tests now wait for the second write poll to block
 after a partial write. They check Closed, full queue Limited, joined shutdown
 and subsequent NotSent. This changes only fork tests.
+
+Upstream 4.0.0 describes STATUS OK as success even for READ. Boundless
+distinguishes a DATA reply from every peer status in its SFTP read path.
+The RawSftpSession documentation follows that existing behavior. The
+scripted peer in `replies_with_trailing_bytes_answer_their_fields` contrasts
+REMOVE and READ receiving OK. Retire this wording when the upstream
+[documentation correction](https://github.com/AspectUnk/russh-sftp/pull/120)
+(open) ships. No wire or error behavior changed.
