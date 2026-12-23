@@ -530,3 +530,19 @@ scripted peer in `replies_with_trailing_bytes_answer_their_fields` contrasts
 REMOVE and READ receiving OK. Retire this wording when the upstream
 [documentation correction](https://github.com/AspectUnk/russh-sftp/pull/120)
 (open) ships. No wire or error behavior changed.
+
+## Attribute flags at reply boundaries
+
+Upstream 4.0.0 truncates undefined flag bits everywhere. In a NAME with
+another file to follow, bytes for an unknown field can look like that file's
+name and attributes. Keep the codec error there so Boundless SSH SFTP
+directory reads cannot return a fabricated entry. Reassess on the next
+upstream codec update. The counted wire sequence identifies the last file.
+For that file and standalone ATTRS, retain upstream truncation and ignore
+the remainder like other reply tails. Missing declared fields still fail.
+No transport, deadline, cancellation or retry path changes.
+
+The scripted runtime_contract cases unknown_before_next_name,
+unknown_in_final_name, unknown_in_attrs and known_two_names cover the
+positions and control. malformed_attributes_and_counts_are_rejected also
+checks missing SIZE with an undefined bit.

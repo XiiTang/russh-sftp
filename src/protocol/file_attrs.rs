@@ -410,7 +410,19 @@ impl<'de> Deserialize<'de> for FileAttributes {
     where
         D: Deserializer<'de>,
     {
-        struct FileAttributesVisitor;
+        Self::decode(deserializer, false)
+    }
+}
+
+impl FileAttributes {
+    pub(super) fn reply_tail<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::decode(d, true)
+    }
+
+    fn decode<'de, D: Deserializer<'de>>(deserializer: D, last: bool) -> Result<Self, D::Error> {
+        struct FileAttributesVisitor {
+            last: bool,
+        }
 
         impl<'de> Visitor<'de> for FileAttributesVisitor {
             type Value = FileAttributes;
@@ -430,8 +442,10 @@ impl<'de> Deserialize<'de> for FileAttributes {
                         .ok_or_else(|| serde::de::Error::custom("truncated SFTP attributes"))
                 }
                 let flags = required::<_, u32>(&mut seq)?;
-                let attrs = FileAttr::from_bits(flags)
-                    .ok_or_else(|| serde::de::Error::custom("unknown SFTP attribute flags"))?;
+                let attrs = FileAttr::from_bits_truncate(flags);
+                if !self.last && attrs.bits() != flags {
+                    return Err(serde::de::Error::custom("unknown SFTP attribute flags"));
+                }
 
                 Ok(FileAttributes {
                     size: if attrs.contains(FileAttr::SIZE) {
@@ -475,6 +489,6 @@ impl<'de> Deserialize<'de> for FileAttributes {
             }
         }
 
-        deserializer.deserialize_any(FileAttributesVisitor)
+        deserializer.deserialize_any(FileAttributesVisitor { last })
     }
 }

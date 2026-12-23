@@ -4,6 +4,7 @@ use super::{impl_packet_for, impl_request_id, FileAttributes, Packet, RequestId}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Attrs {
     pub id: u32,
+    #[serde(deserialize_with = "FileAttributes::reply_tail")]
     pub attrs: FileAttributes,
 }
 

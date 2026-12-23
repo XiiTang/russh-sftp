@@ -6,7 +6,51 @@ use super::{impl_packet_for, impl_request_id, File, Packet, RequestId};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Name {
     pub id: u32,
+    #[serde(deserialize_with = "files")]
     pub files: Vec<File>,
+}
+
+fn files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<File>, D::Error> {
+    use super::{FileAttributes, SftpString};
+    use serde::de::{SeqAccess, Visitor};
+
+    #[derive(Deserialize)]
+    struct LastFile(
+        SftpString,
+        String,
+        #[serde(deserialize_with = "FileAttributes::reply_tail")] FileAttributes,
+    );
+
+    struct Files;
+    impl<'de> Visitor<'de> for Files {
+        type Value = Vec<File>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("SFTP NAME entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut files = Vec::new();
+            // The wire decoder gives the exact remaining NAME count. Unknown
+            // attribute data before another entry could impersonate its filename.
+            while seq.size_hint() != Some(1) {
+                let Some(file) = seq.next_element()? else {
+                    return Ok(files);
+                };
+                files.push(file);
+            }
+            let LastFile(filename, longname, attrs) = seq
+                .next_element()?
+                .ok_or_else(|| serde::de::Error::custom("missing final SFTP NAME entry"))?;
+            files.push(File {
+                filename,
+                longname,
+                attrs,
+            });
+            Ok(files)
+        }
+    }
+    d.deserialize_seq(Files)
 }
 
 impl_request_id!(Name);

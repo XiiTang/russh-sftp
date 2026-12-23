@@ -65,8 +65,8 @@ fn opaque_handles_extended_attributes_unknown_status_and_announcements() {
 #[test]
 fn malformed_attributes_and_counts_are_rejected() {
     for bytes in [
+        vec![105, 0, 0, 0, 1, 0, 0, 0, 17], // undefined bit plus missing size
         vec![105, 0, 0, 0, 1, 0, 0, 0, 1],  // size flag with missing u64
-        vec![105, 0, 0, 0, 1, 0, 0, 0, 16], // unknown flags
         vec![105, 0, 0, 0, 1, 128, 0, 0, 0, 255, 255, 255, 255], // impossible extended count
     ] {
         assert!(Packet::try_from(&mut Bytes::from(bytes)).is_err());
@@ -246,4 +246,76 @@ fn name_reply_preserves_filename_and_decodes_longname() {
         assert_eq!(file.filename.as_bytes(), *filename);
         assert_eq!(file.longname, String::from_utf8_lossy(longname));
     }
+}
+
+async fn attribute_reply(unknown: Option<usize>, standalone: bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let session = RawSftpSession::new(stream);
+        let (version, ()) = tokio::join!(session.init(), async {
+            let mut init = [0; 9];
+            peer.read_exact(&mut init).await.unwrap();
+            peer.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).await.unwrap();
+        });
+        version.unwrap();
+        let reply = async {
+            let len = peer.read_u32().await.unwrap();
+            let mut req = vec![0; len as usize];
+            peer.read_exact(&mut req).await.unwrap();
+            let mut body = vec![if standalone { 105 } else { 104 }];
+            body.extend(&req[1..5]);
+            if !standalone {
+                body.extend(2u32.to_be_bytes());
+            }
+            for i in 0..if standalone { 1 } else { 2 } {
+                if !standalone {
+                    body.extend([0, 0, 0, 1, b'a' + i as u8, 0, 0, 0, 0]);
+                }
+                body.extend(if unknown == Some(i) { 17u32 } else { 1u32 }.to_be_bytes());
+                body.extend((10 + i as u64).to_be_bytes());
+                if unknown == Some(i) {
+                    // Looks like a complete extra file named x.
+                    body.extend([0, 0, 0, 1, b'x', 0, 0, 0, 0, 0, 0, 0, 0]);
+                }
+            }
+            peer.write_u32(body.len() as u32).await.unwrap();
+            peer.write_all(&body).await.unwrap();
+        };
+        if standalone {
+            let (answer, ()) = tokio::join!(session.stat("file"), reply);
+            assert_eq!(answer.unwrap().attrs.size, Some(10));
+        } else {
+            let (answer, ()) = tokio::join!(session.readdir(vec![1]), reply);
+            if unknown == Some(0) {
+                assert!(matches!(
+                    answer,
+                    Err(russh_sftp::client::error::Error::Protocol(_))
+                ));
+            } else {
+                let files = answer.unwrap().files;
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].attrs.size, Some(10));
+                assert_eq!(files[1].filename.to_string(), "b");
+                assert_eq!(files[1].attrs.size, Some(11));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn unknown_before_next_name() {
+    attribute_reply(Some(0), false).await;
+}
+#[tokio::test]
+async fn unknown_in_final_name() {
+    attribute_reply(Some(1), false).await;
+}
+#[tokio::test]
+async fn unknown_in_attrs() {
+    attribute_reply(Some(0), true).await;
+}
+#[tokio::test]
+async fn known_two_names() {
+    attribute_reply(None, false).await;
 }
