@@ -30,14 +30,31 @@ fn files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<File>, D::Error> 
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut files = Vec::new();
-            // The wire decoder gives the exact remaining NAME count. Unknown
-            // attribute data before another entry could impersonate its filename.
-            while seq.size_hint() != Some(1) {
-                let Some(file) = seq.next_element()? else {
-                    return Ok(files);
-                };
-                files.push(file);
+            // deserialize_any starts with the remaining wire bytes, including
+            // the count. Each entry needs two string lengths and the flags.
+            let bytes = seq.size_hint().unwrap_or(0);
+            let count = seq
+                .next_element::<u32>()?
+                .ok_or_else(|| serde::de::Error::custom("missing SFTP NAME count"))?
+                as usize;
+            if count > bytes.saturating_sub(4) / 12 {
+                return Err(serde::de::Error::custom(
+                    "SFTP NAME count exceeds remaining payload",
+                ));
+            }
+
+            // Match Serde's Vec<File> allocation, including its 1 MiB cap.
+            // Boundless charges the retained listing by capacity.
+            let mut files =
+                Vec::with_capacity(count.min((1024 * 1024) / std::mem::size_of::<File>()));
+            if count == 0 {
+                return Ok(files);
+            }
+            for _ in 1..count {
+                files.push(
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::custom("missing SFTP NAME entry"))?,
+                );
             }
             let LastFile(filename, longname, attrs) = seq
                 .next_element()?
@@ -50,7 +67,7 @@ fn files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<File>, D::Error> 
             Ok(files)
         }
     }
-    d.deserialize_seq(Files)
+    d.deserialize_any(Files)
 }
 
 impl_request_id!(Name);
@@ -60,6 +77,26 @@ impl_packet_for!(Name);
 mod tests {
     use super::*;
     use crate::{de, ser};
+
+    #[test]
+    fn one_name_retains_one_file_slot() {
+        let mut bytes = ser::to_bytes(&(1_u32, 1_u32, "", "", 0_u32)).unwrap();
+        let name: Name = de::from_bytes(&mut bytes).unwrap();
+        assert_eq!(name.files.len(), 1);
+        assert_eq!(name.files.capacity(), 1);
+    }
+
+    #[test]
+    fn impossible_name_count_fails_before_decoding_entries() {
+        // Twelve bytes pass the generic one-byte-per-item check for a
+        // count of twelve, but can hold only one minimal NAME entry.
+        let mut bytes = ser::to_bytes(&(1_u32, 12_u32, "", "", 0_u32)).unwrap();
+        assert!(matches!(
+            de::from_bytes::<Name>(&mut bytes),
+            Err(crate::error::Error::BadMessage(_))
+        ));
+        assert_eq!(bytes.len(), 12);
+    }
 
     #[test]
     fn extended_attrs_are_preserved() {

@@ -546,3 +546,12 @@ The scripted runtime_contract cases unknown_before_next_name,
 unknown_in_final_name, unknown_in_attrs and known_two_names cover the
 positions and control. malformed_attributes_and_counts_are_rejected also
 checks missing SIZE with an undefined bit.
+
+Boundless charges retained directory entries by capacity. The NAME visitor
+preserves the former Serde Vec<File> initial capacity (count capped at
+1 MiB of slots) and subsequent push growth. Before reserving, require room
+for at least two string lengths and one attribute flag word per file.
+The generic sequence check allowed one byte per item. Malformed counts now
+fail before reading entries, with the same codec error path. The NAME tests
+one_name_retains_one_file_slot and impossible_name_count_fails_before_decoding_entries
+cover the retained capacity and early refusal.
