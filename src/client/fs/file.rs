@@ -44,6 +44,8 @@ impl ReadState {
         self.pos = 0;
         self.offset = offset;
         self.eof = false;
+        // A short read near EOF must not limit later reads
+        self.chunk_len = None;
     }
 
     fn poll_read(
@@ -501,6 +503,7 @@ mod write_capacity_tests {
     fn features() -> Features {
         Features {
             hardlink: false,
+            posix_rename: false,
             fsync: false,
             statvfs: false,
             expand_path: false,
@@ -623,6 +626,7 @@ mod write_capacity_tests {
             vec![7],
             Features {
                 hardlink: false,
+                posix_rename: false,
                 fsync: false,
                 statvfs: false,
                 expand_path: false,

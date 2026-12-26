@@ -555,3 +555,14 @@ The generic sequence check allowed one byte per item. Malformed counts now
 fail before reading entries, with the same codec error path. The NAME tests
 one_name_retains_one_file_slot and impossible_name_count_fails_before_decoding_entries
 cover the retained capacity and early refusal.
+
+## Restore 4.0.0 high-level behavior
+
+Boundless #3231. Use dc679c0 for file types, metadata, seek reset and
+SftpSession, including upstream tests for opaque handles, directory order
+and cleanup, write truncation, short reads and POSIX rename. The high-level
+client adapts opaque handles to the admission API's Vec, submits the same
+best-effort CLOSE after a failed READDIR, uses Version::supports on ordered
+extensions and converts both rename paths before submission. File's two
+admission fixtures set the restored feature to false. Boundless uses the
+raw client, not a separate high-level policy. No upstream fix is pending.
